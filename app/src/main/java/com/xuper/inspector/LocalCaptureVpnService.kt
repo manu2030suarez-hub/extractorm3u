@@ -230,9 +230,9 @@ object DnsPacket {
         var sum = 0L
         var i = offset
         while (i < offset + length) {
-            val word = ((data[i].toInt() and 255) shl 8) or
-                if (i + 1 < offset + length) (data[i + 1].toInt() and 255) else 0
-            sum += word.toLong()
+            val high = (data[i].toInt() and 255) shl 8
+            val low = if (i + 1 < offset + length) data[i + 1].toInt() and 255 else 0
+            sum += (high or low).toLong()
             i += 2
         }
         while ((sum ushr 16) != 0L) sum = (sum and 0xFFFF) + (sum ushr 16)
