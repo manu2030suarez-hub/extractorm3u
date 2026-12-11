@@ -283,7 +283,7 @@ object CaptureStore {
 
     fun read(context: android.content.Context): String =
         try { File(context.filesDir, LOG).takeIf { it.exists() }?.readText().orEmpty() }
-        catch (_: Exception) {}
+        catch (_: Exception) { "" }
 
     fun asJson(context: android.content.Context): String {
         val result = JSONArray()
@@ -306,7 +306,7 @@ object CaptureStore {
                 ).joinToString(","))
             } catch (_: Exception) {}
         }
-        return rows.joinToString("\\n")
+        return rows.joinToString("\n")
     }
 
     fun asText(context: android.content.Context): String =
@@ -315,7 +315,7 @@ object CaptureStore {
                 val item = JSONObject(line)
                 item.opt("time").toString() + " - " + item.optString("type") + ": " + item.optString("detail")
             } catch (_: Exception) { null }
-        }.joinToString("\\n")
+        }.joinToString("\n")
 
     @Synchronized fun clear(context: android.content.Context) { File(context.filesDir, LOG).delete() }
 }
