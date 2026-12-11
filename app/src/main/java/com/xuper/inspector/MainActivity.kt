@@ -51,6 +51,10 @@ fun XuperInspectorApp() {
     var sourceName by remember { mutableStateOf("Ninguna lista cargada") }
     var query by remember { mutableStateOf("") }
     var playlistUrl by remember { mutableStateOf("") }
+    var xtreamServer by remember { mutableStateOf("") }
+    var xtreamUsername by remember { mutableStateOf("") }
+    var xtreamPassword by remember { mutableStateOf("") }
+    var allowInsecureXtream by remember { mutableStateOf(false) }
     var remoteLoading by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("Listo para analizar archivos locales") }
     var selected by remember { mutableStateOf("Inicio") }
@@ -215,6 +219,47 @@ fun XuperInspectorApp() {
                                 ) {
                                     Text(if (remoteLoading) "LEYENDO…" else "LEER LISTA")
                                 }
+                            }
+                        }
+                    }
+                    item {
+                        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                            shape = RoundedCornerShape(18.dp)) {
+                            Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("IMPORTAR DESDE API IPTV", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
+                                Text("Para cuentas y servidores Xtream compatibles. Introduce los datos de una suscripción que estés autorizado a utilizar.", fontSize = 12.sp, color = Color.LightGray)
+                                OutlinedTextField(value = xtreamServer, onValueChange = { xtreamServer = it }, modifier = Modifier.fillMaxWidth(),
+                                    label = { Text("Servidor (dominio y puerto)") }, placeholder = { Text("https://servidor:8080") }, singleLine = true)
+                                OutlinedTextField(value = xtreamUsername, onValueChange = { xtreamUsername = it }, modifier = Modifier.fillMaxWidth(),
+                                    label = { Text("Usuario") }, singleLine = true)
+                                OutlinedTextField(value = xtreamPassword, onValueChange = { xtreamPassword = it }, modifier = Modifier.fillMaxWidth(),
+                                    label = { Text("Contraseña") }, singleLine = true)
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Checkbox(checked = allowInsecureXtream, onCheckedChange = { allowInsecureXtream = it })
+                                    Text("Permitir HTTP sin cifrar (menos seguro)", fontSize = 12.sp, color = Color(0xFFFFC978))
+                                }
+                                Button(onClick = {
+                                    scope.launch {
+                                        remoteLoading = true
+                                        status = "Consultando API IPTV y obteniendo categorías y canales…"
+                                        try {
+                                            val loaded = withContext(Dispatchers.IO) {
+                                                XtreamApiReader.read(xtreamServer, xtreamUsername, xtreamPassword, allowInsecureXtream)
+                                            }
+                                            channels = loaded
+                                            sourceName = "API IPTV · ${loaded.size} canales"
+                                            status = "API leída correctamente: ${loaded.size} canales. Ya puedes exportar la lista M3U."
+                                        } catch (error: Exception) {
+                                            status = "No se pudo leer la API: ${error.message ?: "respuesta no válida"}"
+                                        } finally {
+                                            remoteLoading = false
+                                        }
+                                    }
+                                }, enabled = !remoteLoading && xtreamServer.isNotBlank() && xtreamUsername.isNotBlank() && xtreamPassword.isNotBlank(),
+                                    modifier = Modifier.fillMaxWidth()) {
+                                    Text(if (remoteLoading) "CONECTANDO…" else "OBTENER CANALES")
+                                }
+                                Text("Nota: con HTTP, usuario y contraseña viajan sin cifrar. Usa HTTPS siempre que el servidor lo permita.", fontSize = 11.sp, color = Color(0xFFFFC978))
                             }
                         }
                     }
