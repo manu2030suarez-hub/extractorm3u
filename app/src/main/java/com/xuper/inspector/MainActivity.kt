@@ -15,6 +15,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -61,6 +62,7 @@ fun XuperInspectorApp() {
     var remoteLoading by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("Listo para analizar archivos locales") }
     var selected by remember { mutableStateOf("Inicio") }
+    val pageListState = rememberLazyListState()
     var drawer by remember { mutableStateOf(false) }
     var targetPackage by remember { mutableStateOf("") }
     var captureLines by remember { mutableStateOf(CaptureStore.read(context).lines().filter { it.isNotBlank() }.takeLast(100)) }
@@ -76,6 +78,20 @@ fun XuperInspectorApp() {
             proxyActive = ProxyCaptureStore.isActive(context)
             proxyLines = ProxyCaptureStore.read(context).lines().filter { it.isNotBlank() }.takeLast(100)
         }
+    }
+
+    // La navegación lateral desplaza a la sección correspondiente.
+    LaunchedEffect(selected, channels.size, query) {
+        val visibleChannels = channels.count { it.name.contains(query, true) || it.group.contains(query, true) }
+        val target = when (selected) {
+            "Inicio" -> 0
+            "Listas M3U" -> 3
+            "Detector" -> 4
+            "Capturas" -> 7 + visibleChannels
+            "Configuración" -> 10 + visibleChannels
+            else -> 0
+        }
+        pageListState.animateScrollToItem(target.coerceAtLeast(0))
     }
 
     val startCaptureService: () -> Unit = {
@@ -143,7 +159,7 @@ fun XuperInspectorApp() {
                     actions = { Icon(Icons.Default.Close, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(end = 18.dp)) }
                 )
             }) { padding ->
-                LazyColumn(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).padding(padding).padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                LazyColumn(state = pageListState, modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).padding(padding).padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                     item {
                         Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface), shape = RoundedCornerShape(18.dp)) {
                             Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
