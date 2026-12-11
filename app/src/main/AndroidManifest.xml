@@ -9,6 +9,13 @@
             <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
         </activity>
         <service
+            android:name=".LocalHttpProxyService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Proxy HTTP local iniciado manualmente por el usuario para inspección de solicitudes propias" />
+        </service>
+        <service
             android:name=".LocalCaptureVpnService"
             android:permission="android.permission.BIND_VPN_SERVICE"
             android:exported="false"
