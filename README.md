@@ -15,3 +15,10 @@ La extracción directa del tráfico de Xuper, captura VPN/PCAP y reproducción m
 
 ## Requisitos
 Android 11 o superior (API 30+). El APK de Actions es una compilación debug para pruebas.
+
+## Rama experimental: captura local
+La rama `feature/local-network-capture` incorpora la declaración del servicio Android `VpnService` y un prototipo que resume cabeceras IPv4, puertos TCP/UDP y nombres de consultas DNS que viajen sin cifrar. Los registros se guardan en almacenamiento privado de la aplicación como JSONL.
+
+**No está lista para activarse desde la interfaz:** el prototipo todavía no reenvía los paquetes del túnel hacia Internet. Si se iniciara ahora, podría interrumpir la conexión de la aplicación filtrada. Antes de habilitar el botón de captura hay que implementar y probar forwarding TCP/UDP/DNS, exclusión del propio socket con `protect()`, IPv6 o bloqueo explícito de IPv6, y cierre/reconexión segura.
+
+No realiza MITM ni descifra HTTPS/TLS, no extrae cuerpos cifrados y no elude DRM, autenticación o certificate pinning.
