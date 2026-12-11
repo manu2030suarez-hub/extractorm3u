@@ -25,7 +25,7 @@ import org.json.JSONObject
 /**
  * DNS-only capture: only traffic to the private DNS endpoint enters this VPN.
  * All other app traffic stays on Android's ordinary network path.
- * DNS is relayed to Cloudflare using a socket protected from this VPN.
+ * DNS is relayed to the device's existing resolver using a socket protected from this VPN.
  * TLS/HTTPS and DNS-over-HTTPS payloads are not decrypted or inspected.
  */
 class LocalCaptureVpnService : VpnService() {
@@ -187,7 +187,6 @@ class LocalCaptureVpnService : VpnService() {
         private const val NOTIFICATION_ID = 771
         private const val VPN_ADDRESS = "10.77.0.1"
         private const val DNS_VPN_ADDRESS = "10.77.0.2"
-        private const val UPSTREAM_DNS = "1.1.1.1"
     }
 }
 
