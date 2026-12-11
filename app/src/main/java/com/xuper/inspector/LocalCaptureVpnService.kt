@@ -17,6 +17,8 @@ import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.util.concurrent.atomic.AtomicBoolean
+import org.json.JSONArray
+import org.json.JSONObject
 
 /**
  * DNS-only capture: only traffic to the private DNS endpoint enters this VPN.
@@ -255,6 +257,38 @@ object CaptureStore {
     fun read(context: android.content.Context): String =
         try { File(context.filesDir, LOG).takeIf { it.exists() }?.readText().orEmpty() }
         catch (_: Exception) {}
+
+    fun asJson(context: android.content.Context): String {
+        val result = JSONArray()
+        read(context).lineSequence().filter { it.isNotBlank() }.forEach { line ->
+            try { result.put(JSONObject(line)) } catch (_: Exception) {}
+        }
+        return result.toString(2)
+    }
+
+    fun asCsv(context: android.content.Context): String {
+        fun cell(value: String) = "\"" + value.replace("\"", "\"\"") + "\""
+        val rows = mutableListOf("time,type,detail")
+        read(context).lineSequence().filter { it.isNotBlank() }.forEach { line ->
+            try {
+                val item = JSONObject(line)
+                rows.add(listOf(
+                    cell(item.opt("time")?.toString().orEmpty()),
+                    cell(item.optString("type")),
+                    cell(item.optString("detail"))
+                ).joinToString(","))
+            } catch (_: Exception) {}
+        }
+        return rows.joinToString("\\n")
+    }
+
+    fun asText(context: android.content.Context): String =
+        read(context).lineSequence().filter { it.isNotBlank() }.mapNotNull { line ->
+            try {
+                val item = JSONObject(line)
+                item.opt("time").toString() + " - " + item.optString("type") + ": " + item.optString("detail")
+            } catch (_: Exception) { null }
+        }.joinToString("\\n")
 
     @Synchronized fun clear(context: android.content.Context) { File(context.filesDir, LOG).delete() }
 }
