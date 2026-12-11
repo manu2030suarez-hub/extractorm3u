@@ -338,6 +338,45 @@ fun XuperInspectorApp() {
                     item {
                         Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                             shape = RoundedCornerShape(18.dp)) {
+                            Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
+                                Text("INSPECCIÓN HTTP POR PROXY LOCAL", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
+                                Text("Modo experimental para aplicaciones que respetan el proxy Wi-Fi de Android. En HTTP sin cifrar puede registrar la URL completa y el método. En HTTPS solo se ve CONNECT (servidor y puerto); la ruta y el respuesta siguen cifradas.", fontSize = 12.sp, color = Color.LightGray)
+                                Text("Pasos: inicia el proxy; ve a Ajustes > Wi-Fi > tu red > Proxy > Manual; coloca servidor 127.0.0.1 y puerto 8888; vuelve a Next y reproduce un canal.", fontSize = 12.sp, color = Color(0xFFFFC978))
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(onClick = {
+                                        context.startForegroundService(Intent(context, LocalHttpProxyService::class.java).setAction(LocalHttpProxyService.ACTION_START))
+                                        status = "Iniciando proxy. Configura el proxy Wi-Fi en 127.0.0.1:8888."
+                                    }, enabled = !proxyActive, modifier = Modifier.weight(1f)) { Text(if (proxyActive) "PROXY ACTIVO" else "INICIAR PROXY") }
+                                    OutlinedButton(onClick = {
+                                        context.startService(Intent(context, LocalHttpProxyService::class.java).setAction(LocalHttpProxyService.ACTION_STOP))
+                                        status = "Deteniendo proxy local."
+                                    }, enabled = proxyActive, modifier = Modifier.weight(1f)) { Text("DETENER") }
+                                }
+                                Text(if (proxyActive) "● Proxy escuchando en 127.0.0.1:8888" else "○ Proxy detenido",
+                                    fontSize = 12.sp, color = if (proxyActive) MaterialTheme.colorScheme.primary else Color.LightGray)
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    TextButton(onClick = { proxyLines = ProxyCaptureStore.read(context).lines().filter { it.isNotBlank() }.takeLast(100) }) { Text("Actualizar") }
+                                    TextButton(onClick = {
+                                        if (ProxyCaptureStore.read(context).isBlank()) status = "Todavía no hay registros del proxy."
+                                        else {
+                                            val send = Intent(Intent.ACTION_SEND).setType("application/json").putExtra(Intent.EXTRA_TEXT, ProxyCaptureStore.read(context))
+                                            context.startActivity(Intent.createChooser(send, "Exportar registros del proxy"))
+                                        }
+                                    }) { Text("Exportar JSON") }
+                                    TextButton(onClick = {
+                                        ProxyCaptureStore.clear(context)
+                                        proxyLines = emptyList()
+                                        status = "Registros del proxy borrados."
+                                    }) { Text("Borrar") }
+                                }
+                                Text(proxyLines.takeLast(12).joinToString("\n"), fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace, color = Color.LightGray)
+                            }
+                        }
+                    }
+                    item {
+                        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                            shape = RoundedCornerShape(18.dp)) {
                             Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Text("CAPTURA DNS LOCAL", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
                                 Text("Registra dominios consultados por DNS tradicional y reenvía las consultas al DNS actual del dispositivo. El resto del tráfico continúa por la conexión normal. Si DNS privado/DoT u otra VPN están activos, la captura se cancela para respetar esa configuración.",
