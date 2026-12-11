@@ -16,9 +16,9 @@ La extracción directa del tráfico de Xuper, captura VPN/PCAP y reproducción m
 ## Requisitos
 Android 11 o superior (API 30+). El APK de Actions es una compilación debug para pruebas.
 
-## Rama experimental: captura local
-La rama `feature/local-network-capture` incorpora la declaración del servicio Android `VpnService` y un prototipo que resume cabeceras IPv4, puertos TCP/UDP y nombres de consultas DNS que viajen sin cifrar. Los registros se guardan en almacenamiento privado de la aplicación como JSONL.
+## Captura DNS local (rama experimental)
+La rama `feature/local-network-capture` añade un servicio Android `VpnService` que enruta únicamente las consultas DNS tradicionales (UDP/53) a un endpoint DNS virtual privado. El servicio las reenvía a Cloudflare DNS mediante un socket protegido contra el bucle VPN y guarda los dominios consultados en el almacenamiento privado de la app como JSONL. El tráfico TCP/UDP restante continúa por la conexión normal del dispositivo.
 
-**No está lista para activarse desde la interfaz:** el prototipo todavía no reenvía los paquetes del túnel hacia Internet. Si se iniciara ahora, podría interrumpir la conexión de la aplicación filtrada. Antes de habilitar el botón de captura hay que implementar y probar forwarding TCP/UDP/DNS, exclusión del propio socket con `protect()`, IPv6 o bloqueo explícito de IPv6, y cierre/reconexión segura.
+La captura puede limitarse a un paquete Android indicado por el usuario. Si el campo se deja vacío, se aplica a todas las aplicaciones. Esta función no inspecciona DNS-over-HTTPS (DoH) ni DNS-over-TLS (DoT), no descifra HTTPS/TLS ni obtiene cuerpos de respuesta HTTP. Tampoco elude DRM, autenticación o certificate pinning. La compatibilidad depende de que Xuper utilice DNS tradicional y respete el DNS configurado por Android.
 
-No realiza MITM ni descifra HTTPS/TLS, no extrae cuerpos cifrados y no elude DRM, autenticación o certificate pinning.
+Esta implementación es experimental y requiere pruebas en un dispositivo real antes de considerarse estable.
