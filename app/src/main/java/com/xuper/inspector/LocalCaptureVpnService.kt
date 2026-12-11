@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
+import android.net.ConnectivityManager
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -29,6 +30,7 @@ import org.json.JSONObject
 class LocalCaptureVpnService : VpnService() {
     private var tunnel: ParcelFileDescriptor? = null
     private val running = AtomicBoolean(false)
+    private var upstreamDns: InetAddress? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
@@ -41,6 +43,25 @@ class LocalCaptureVpnService : VpnService() {
     private fun startCapture(targetPackage: String) {
         if (running.get()) return
         try {
+            val connectivity = getSystemService(ConnectivityManager::class.java)
+            val network = connectivity.activeNetwork
+            val linkProperties = network?.let { connectivity.getLinkProperties(it) }
+            if (linkProperties == null || linkProperties.dnsServers.isEmpty()) {
+                CaptureStore.add(this, "ERROR", "No se pudo detectar el DNS actual del dispositivo")
+                stopSelf()
+                return
+            }
+            if (linkProperties.isPrivateDnsActive) {
+                CaptureStore.add(this, "ERROR", "DNS privado/DoT activo. Se canceló la captura para no alterar esa protección")
+                stopSelf()
+                return
+            }
+            upstreamDns = linkProperties.dnsServers.firstOrNull()
+            if (upstreamDns == null) {
+                CaptureStore.add(this, "ERROR", "No hay un DNS ascendente disponible")
+                stopSelf()
+                return
+            }
             val builder = Builder()
                 .setSession("Xuper Inspector - DNS")
                 .setMtu(1500)
@@ -105,7 +126,7 @@ class LocalCaptureVpnService : VpnService() {
             }
             socket.bind(InetSocketAddress(0))
             socket.soTimeout = 3500
-            val upstream = InetAddress.getByName(UPSTREAM_DNS)
+            val upstream = upstreamDns ?: return null
             socket.send(DatagramPacket(query.payload, query.payload.size, upstream, 53))
             val data = ByteArray(4096)
             val packet = DatagramPacket(data, data.size)
