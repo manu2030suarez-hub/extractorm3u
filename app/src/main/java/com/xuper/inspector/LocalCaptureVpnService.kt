@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
 import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -45,6 +46,12 @@ class LocalCaptureVpnService : VpnService() {
         try {
             val connectivity = getSystemService(ConnectivityManager::class.java)
             val network = connectivity.activeNetwork
+            val capabilities = network?.let { connectivity.getNetworkCapabilities(it) }
+            if (capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) {
+                CaptureStore.add(this, "ERROR", "Hay otra VPN activa. Desconéctala antes de iniciar Xuper Inspector")
+                stopSelf()
+                return
+            }
             val linkProperties = network?.let { connectivity.getLinkProperties(it) }
             if (linkProperties == null || linkProperties.dnsServers.isEmpty()) {
                 CaptureStore.add(this, "ERROR", "No se pudo detectar el DNS actual del dispositivo")
