@@ -76,24 +76,24 @@ object M3uParser {
     fun toJson(channels: List<Channel>): String = buildString {
         appendLine("{")
         appendLine("  \"format\": \"XuperInspector.channels.v1\",")
-        appendLine("  \"count\": \${channels.size},")
+        appendLine("  \"count\": ${channels.size},")
         appendLine("  \"channels\": [")
         channels.forEachIndexed { index, channel ->
             appendLine("    {")
             appendLine("      \"index\": $index,")
-            appendLine("      \"name\": \${jsonString(channel.name)},")
-            appendLine("      \"url\": \${jsonString(channel.url)},")
-            appendLine("      \"group\": \${jsonString(channel.group)},")
-            appendLine("      \"logo\": \${jsonString(channel.logo)},")
-            appendLine("      \"tvg_id\": \${jsonString(channel.tvgId)},")
+            appendLine("      \"name\": ${jsonString(channel.name)},")
+            appendLine("      \"url\": ${jsonString(channel.url)},")
+            appendLine("      \"group\": ${jsonString(channel.group)},")
+            appendLine("      \"logo\": ${jsonString(channel.logo)},")
+            appendLine("      \"tvg_id\": ${jsonString(channel.tvgId)},")
             appendLine("      \"attributes\": {")
             channel.attributes.entries.forEachIndexed { attrIndex, entry ->
                 val comma = if (attrIndex == channel.attributes.size - 1) "" else ","
-                appendLine("        \${jsonString(entry.key)}: \${jsonString(entry.value)}$comma")
+                appendLine("        ${jsonString(entry.key)}: ${jsonString(entry.value)}$comma")
             }
             appendLine("      },")
-            appendLine("      \"options\": [\${channel.options.joinToString(", ") { jsonString(it) }}],")
-            appendLine("      \"favorite\": \${channel.favorite}")
+            appendLine("      \"options\": [${channel.options.joinToString(", ") { jsonString(it) }}],")
+            appendLine("      \"favorite\": ${channel.favorite}")
             append("    }")
             appendLine(if (index == channels.lastIndex) "" else ",")
         }
@@ -105,12 +105,12 @@ object M3uParser {
         append('"')
         value.forEach { char ->
             when (char) {
-                '"' -> append("\\\\\\"")
-                '\\\\' -> append("\\\\\\\\")
-                '\\n' -> append("\\\\n")
-                '\\r' -> append("\\\\r")
-                '\\t' -> append("\\\\t")
-                else -> if (char.code < 0x20) append("\\\\u%04x".format(char.code)) else append(char)
+                '"' -> append("\\\"")
+                '\\' -> append("\\\\")
+                '\n' -> append("\\n")
+                '\r' -> append("\\r")
+                '\t' -> append("\\t")
+                else -> if (char.code < 0x20) append("\\u%04x".format(char.code)) else append(char)
             }
         }
         append('"')
