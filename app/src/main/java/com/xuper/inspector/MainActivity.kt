@@ -30,7 +30,7 @@ import kotlinx.coroutines.delay
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-data class Channel(val name: String, val url: String, val group: String = "", val logo: String = "", val favorite: Boolean = false)
+data class Channel(val name: String, val url: String, val group: String = "", val logo: String = "", val favorite: Boolean = false, val tvgId: String = "", val attributes: Map<String, String> = emptyMap(), val options: List<String> = emptyList())
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -91,6 +91,15 @@ fun XuperInspectorApp() {
                 context.contentResolver.openOutputStream(uri)?.bufferedWriter(Charsets.UTF_8)?.use { it.write(toM3u(channels)) }
                 status = "Lista exportada correctamente"
             } catch (e: Exception) { status = "Error al exportar: ${e.message}" }
+        }
+    }
+
+    val exportJsonLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        if (uri != null) {
+            try {
+                context.contentResolver.openOutputStream(uri)?.bufferedWriter(Charsets.UTF_8)?.use { it.write(M3uParser.toJson(channels)) }
+                status = "JSON exportado: ${channels.size} canales"
+            } catch (e: Exception) { status = "Error al exportar JSON: ${e.message}" }
         }
     }
 
@@ -158,6 +167,10 @@ fun XuperInspectorApp() {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedButton(onClick = { importLauncher.launch(arrayOf("*/*")) }, modifier = Modifier.weight(1f)) { Icon(Icons.Default.FolderOpen, null); Spacer(Modifier.width(5.dp)); Text("Importar") }
                             OutlinedButton(onClick = { exportLauncher.launch("xuper_inspector.m3u") }, modifier = Modifier.weight(1f), enabled = channels.isNotEmpty()) { Icon(Icons.Default.Save, null); Spacer(Modifier.width(5.dp)); Text("Exportar") }
+                        }
+                        OutlinedButton(onClick = { exportJsonLauncher.launch("xuper_inspector_canales.json") },
+                            modifier = Modifier.fillMaxWidth(), enabled = channels.isNotEmpty()) {
+                            Icon(Icons.Default.DataObject, null); Spacer(Modifier.width(6.dp)); Text("EXPORTAR CANALES A JSON")
                         }
                     }
                     item {
@@ -271,32 +284,6 @@ fun StatCard(label: String, value: String, modifier: Modifier = Modifier) {
     }
 }
 
-fun parseM3u(input: String): List<Channel> {
-    val result = mutableListOf<Channel>()
-    var name = ""
-    var group = ""
-    var logo = ""
-    input.lineSequence().forEach { raw ->
-        val line = raw.trim()
-        if (line.startsWith("#EXTINF", true)) {
-            name = line.substringAfterLast(',', "Canal sin nombre").trim().ifBlank { "Canal sin nombre" }
-            group = Regex("""group-title=["']([^"']*)["']""", RegexOption.IGNORE_CASE).find(line)?.groupValues?.get(1).orEmpty()
-            logo = Regex("""tvg-logo=["']([^"']*)["']""", RegexOption.IGNORE_CASE).find(line)?.groupValues?.get(1).orEmpty()
-        } else if (line.isNotEmpty() && !line.startsWith("#") && (line.startsWith("http://", true) || line.startsWith("https://", true))) {
-            result += Channel(name.ifBlank { line.substringAfterLast('/').ifBlank { "Stream" } }, line, group, logo)
-            name = ""; group = ""; logo = ""
-        }
-    }
-    return result
-}
+fun parseM3u(input: String): List<Channel> = M3uParser.parse(input)
 
-fun toM3u(channels: List<Channel>): String = buildString {
-    appendLine("#EXTM3U")
-    channels.forEach { c ->
-        append("#EXTINF:-1")
-        if (c.logo.isNotBlank()) append(" tvg-logo=\"${c.logo}\"")
-        if (c.group.isNotBlank()) append(" group-title=\"${c.group}\"")
-        appendLine(",${c.name}")
-        appendLine(c.url)
-    }
-}
+fun toM3u(channels: List<Channel>): String = M3uParser.toM3u(channels)
