@@ -35,10 +35,20 @@ class LocalCaptureVpnService : VpnService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_START -> startCapture(intent.getStringExtra(EXTRA_PACKAGE).orEmpty())
+            ACTION_START -> {
+                val target = intent.getStringExtra(EXTRA_PACKAGE).orEmpty()
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(KEY_PACKAGE, target).apply()
+                startForeground(NOTIFICATION_ID, buildNotification())
+                startCapture(target)
+            }
             ACTION_STOP -> stopCapture()
+            else -> {
+                // Android may recreate a sticky foreground service after reclaiming its process.
+                startForeground(NOTIFICATION_ID, buildNotification())
+                startCapture(getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_PACKAGE, "").orEmpty())
+            }
         }
-        return START_NOT_STICKY
+        return START_STICKY
     }
 
     private fun startCapture(targetPackage: String) {
@@ -86,9 +96,8 @@ class LocalCaptureVpnService : VpnService() {
                 return
             }
             running.set(true)
-            CaptureStore.active = true
-            startForeground(NOTIFICATION_ID, buildNotification())
-            CaptureStore.add(this, "INFO", "Captura DNS iniciada. Aplicación: " +
+            CaptureStore.setActive(this, true)
+            CaptureStore.add(this, "INFO", "Captura DNS iniciada en segundo plano. Aplicación: "
                 targetPackage.ifBlank { "todas las aplicaciones" })
             Thread({ readDnsPackets() }, "XuperInspector-DNS").start()
         } catch (error: Exception) {
@@ -149,7 +158,7 @@ class LocalCaptureVpnService : VpnService() {
         running.set(false)
         try { tunnel?.close() } catch (_: Exception) {}
         tunnel = null
-        CaptureStore.active = false
+        CaptureStore.setActive(this, false)
         CaptureStore.add(this, "INFO", "Captura detenida")
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -180,11 +189,21 @@ class LocalCaptureVpnService : VpnService() {
         super.onRevoke()
     }
 
+    override fun onDestroy() {
+        running.set(false)
+        try { tunnel?.close() } catch (_: Exception) {}
+        tunnel = null
+        CaptureStore.setActive(this, false)
+        super.onDestroy()
+    }
+
     companion object {
         const val ACTION_START = "com.xuper.inspector.START_CAPTURE"
         const val ACTION_STOP = "com.xuper.inspector.STOP_CAPTURE"
         const val EXTRA_PACKAGE = "target_package"
         private const val NOTIFICATION_ID = 771
+        private const val PREFS = "capture_service"
+        private const val KEY_PACKAGE = "target_package"
         private const val VPN_ADDRESS = "10.77.0.1"
         private const val DNS_VPN_ADDRESS = "10.77.0.2"
     }
@@ -271,7 +290,20 @@ object DnsPacket {
 
 object CaptureStore {
     @Volatile var active = false
+        private set
     private const val LOG = "capture-log.jsonl"
+    private const val PREFS = "capture_state"
+    private const val KEY_ACTIVE = "active"
+
+    fun setActive(context: android.content.Context, value: Boolean) {
+        active = value
+        context.getSharedPreferences(PREFS, android.content.Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_ACTIVE, value).apply()
+    }
+
+    fun isActive(context: android.content.Context): Boolean =
+        context.getSharedPreferences(PREFS, android.content.Context.MODE_PRIVATE)
+            .getBoolean(KEY_ACTIVE, active)
 
     @Synchronized fun add(context: android.content.Context, type: String, detail: String) {
         val escaped = detail.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ")
