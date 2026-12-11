@@ -275,9 +275,9 @@ object CaptureStore {
     private const val LOG = "capture-log.jsonl"
 
     @Synchronized fun add(context: android.content.Context, type: String, detail: String) {
-        val escaped = detail.replace("\\\\", "\\\\\\\\").replace("\\"", "\\\\\\"").replace("\\n", " ")
-        val line = "{\\"time\\":" + System.currentTimeMillis() + ",\\"type\\":\\"" + type +
-            "\\",\\"detail\\":\\"" + escaped + "\\"}\\n"
+        val escaped = detail.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ")
+        val line = "{\"time\":" + System.currentTimeMillis() +
+            ",\"type\":\"" + type + "\",\"detail\":\"" + escaped + "\"}\n"
         try { FileOutputStream(File(context.filesDir, LOG), true).bufferedWriter().use { it.write(line) } }
         catch (_: Exception) {}
     }
