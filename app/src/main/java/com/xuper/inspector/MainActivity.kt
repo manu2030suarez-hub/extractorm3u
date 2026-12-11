@@ -27,6 +27,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.font.FontFamily
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
@@ -43,9 +46,12 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun XuperInspectorApp() {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var channels by remember { mutableStateOf(listOf<Channel>()) }
     var sourceName by remember { mutableStateOf("Ninguna lista cargada") }
     var query by remember { mutableStateOf("") }
+    var playlistUrl by remember { mutableStateOf("") }
+    var remoteLoading by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("Listo para analizar archivos locales") }
     var selected by remember { mutableStateOf("Inicio") }
     var drawer by remember { mutableStateOf(false) }
@@ -171,6 +177,45 @@ fun XuperInspectorApp() {
                         OutlinedButton(onClick = { exportJsonLauncher.launch("xuper_inspector_canales.json") },
                             modifier = Modifier.fillMaxWidth(), enabled = channels.isNotEmpty()) {
                             Icon(Icons.Default.DataObject, null); Spacer(Modifier.width(6.dp)); Text("EXPORTAR CANALES A JSON")
+                        }
+                    }
+                    item {
+                        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                            shape = RoundedCornerShape(18.dp)) {
+                            Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("LEER LISTA DESDE INTERNET", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
+                                Text("Admite enlaces HTTPS que devuelvan M3U directamente, incluidos endpoints .php cuando su respuesta sea una lista.", fontSize = 12.sp, color = Color.LightGray)
+                                OutlinedTextField(
+                                    value = playlistUrl,
+                                    onValueChange = { playlistUrl = it },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    label = { Text("URL de lista M3U / PHP") },
+                                    placeholder = { Text("https://servidor.example/lista.php") },
+                                    singleLine = true
+                                )
+                                Button(
+                                    onClick = {
+                                        scope.launch {
+                                            remoteLoading = true
+                                            status = "Consultando la dirección y comprobando si devuelve M3U…"
+                                            try {
+                                                val loaded = withContext(Dispatchers.IO) { M3uRemoteReader.read(playlistUrl) }
+                                                channels = loaded
+                                                sourceName = playlistUrl.substringBefore('?').substringAfterLast('/').ifBlank { "Lista remota" }
+                                                status = "Lista remota cargada correctamente: ${loaded.size} canales"
+                                            } catch (error: Exception) {
+                                                status = "No se pudo leer la lista: ${error.message ?: "respuesta no válida"}"
+                                            } finally {
+                                                remoteLoading = false
+                                            }
+                                        }
+                                    },
+                                    enabled = !remoteLoading && playlistUrl.isNotBlank(),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(if (remoteLoading) "LEYENDO…" else "LEER LISTA")
+                                }
+                            }
                         }
                     }
                     item {
