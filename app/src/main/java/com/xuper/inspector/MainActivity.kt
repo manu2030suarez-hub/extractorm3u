@@ -178,7 +178,7 @@ fun XuperInspectorApp() {
                             shape = RoundedCornerShape(18.dp)) {
                             Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Text("CAPTURA DNS LOCAL", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
-                                Text("Registra nombres de dominio consultados por DNS tradicional. El resto del tráfico de Xuper continúa por la conexión normal.",
+                                Text("Registra dominios consultados por DNS tradicional. El resto del tráfico continúa por la conexión normal. Las consultas se reenvían a Cloudflare DNS (1.1.1.1).",
                                     fontSize = 12.sp, color = Color.LightGray)
                                 OutlinedTextField(
                                     value = targetPackage,
@@ -203,20 +203,31 @@ fun XuperInspectorApp() {
                                 Text(if (captureActive) "● Captura activa" else "○ Captura detenida",
                                     fontSize = 12.sp,
                                     color = if (captureActive) MaterialTheme.colorScheme.primary else Color.LightGray)
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                     TextButton(onClick = {
-                                        captureLines = CaptureStore.read(context).lines()
-                                            .filter { it.isNotBlank() }.takeLast(100)
-                                    }) { Text("Actualizar registros") }
+                                        captureLines = CaptureStore.read(context).lines().filter { it.isNotBlank() }.takeLast(100)
+                                    }) { Text("Actualizar") }
                                     TextButton(onClick = {
-                                        val log = CaptureStore.read(context)
-                                        if (log.isBlank()) status = "Todavía no hay registros para exportar."
+                                        if (CaptureStore.read(context).isBlank()) status = "Todavía no hay registros para exportar."
                                         else {
-                                            val send = Intent(Intent.ACTION_SEND).setType("application/x-ndjson")
-                                                .putExtra(Intent.EXTRA_TEXT, log)
-                                            context.startActivity(Intent.createChooser(send, "Exportar captura JSONL"))
+                                            val send = Intent(Intent.ACTION_SEND).setType("application/json").putExtra(Intent.EXTRA_TEXT, CaptureStore.asJson(context))
+                                            context.startActivity(Intent.createChooser(send, "Exportar captura JSON"))
                                         }
-                                    }) { Text("Exportar JSONL") }
+                                    }) { Text("JSON") }
+                                    TextButton(onClick = {
+                                        if (CaptureStore.read(context).isBlank()) status = "Todavía no hay registros para exportar."
+                                        else {
+                                            val send = Intent(Intent.ACTION_SEND).setType("text/csv").putExtra(Intent.EXTRA_TEXT, CaptureStore.asCsv(context))
+                                            context.startActivity(Intent.createChooser(send, "Exportar captura CSV"))
+                                        }
+                                    }) { Text("CSV") }
+                                    TextButton(onClick = {
+                                        if (CaptureStore.read(context).isBlank()) status = "Todavía no hay registros para exportar."
+                                        else {
+                                            val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, CaptureStore.asText(context))
+                                            context.startActivity(Intent.createChooser(send, "Exportar captura TXT"))
+                                        }
+                                    }) { Text("TXT") }
                                 }
                                 Text(captureLines.takeLast(10).joinToString("\n"), fontSize = 10.sp,
                                     fontFamily = FontFamily.Monospace, color = Color.LightGray)
