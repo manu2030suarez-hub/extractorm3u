@@ -90,8 +90,12 @@ class LocalHttpProxyService : Service() {
                         !it.startsWith("Connection:", true)
                     }.forEach { out.write((it + "\r\n").toByteArray(Charsets.ISO_8859_1)) }
                     out.write("Connection: close\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
-                    val contentLength = headerValue(lines, "Content-Length")?.toLongOrNull() ?: 0L
-                    copyExactly(input, out, contentLength)
+                    val transferEncoding = headerValue(lines, "Transfer-Encoding").orEmpty()
+                    if (transferEncoding.contains("chunked", true)) copyChunked(input, out)
+                    else {
+                        val contentLength = headerValue(lines, "Content-Length")?.toLongOrNull() ?: 0L
+                        copyExactly(input, out, contentLength)
+                    }
                     out.flush()
                     upstream.getInputStream().copyTo(incoming.getOutputStream())
                 }
@@ -153,6 +157,42 @@ class LocalHttpProxyService : Service() {
             output.write(buffer, 0, count)
             remaining -= count
         }
+    }
+
+    private fun copyChunked(input: BufferedInputStream, output: java.io.OutputStream) {
+        while (true) {
+            val sizeLine = readAsciiLine(input) ?: return
+            output.write((sizeLine + "\r\n").toByteArray(Charsets.ISO_8859_1))
+            val size = sizeLine.substringBefore(";").trim().toLongOrNull(16) ?: return
+            if (size == 0L) {
+                while (true) {
+                    val trailer = readAsciiLine(input) ?: return
+                    output.write((trailer + "\r\n").toByteArray(Charsets.ISO_8859_1))
+                    if (trailer.isEmpty()) return
+                }
+            }
+            copyExactly(input, output, size)
+            val cr = input.read()
+            val lf = input.read()
+            if (cr >= 0) output.write(cr)
+            if (lf >= 0) output.write(lf)
+        }
+    }
+
+    private fun readAsciiLine(input: BufferedInputStream): String? {
+        val line = java.io.ByteArrayOutputStream()
+        var previous = -1
+        while (line.size() < 8192) {
+            val value = input.read()
+            if (value < 0) return if (line.size() == 0) null else String(line.toByteArray(), Charsets.ISO_8859_1)
+            if (previous == 13 && value == 10) {
+                val bytes = line.toByteArray()
+                return String(if (bytes.isNotEmpty()) bytes.copyOf(bytes.size - 1) else bytes, Charsets.ISO_8859_1)
+            }
+            line.write(value)
+            previous = value
+        }
+        return null
     }
 
     private fun notification(): Notification {
