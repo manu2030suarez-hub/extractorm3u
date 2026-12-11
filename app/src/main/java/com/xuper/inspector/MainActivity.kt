@@ -131,8 +131,17 @@ fun XuperInspectorApp() {
                                     val permissionIntent = VpnService.prepare(context)
                                     if (permissionIntent == null) startCaptureService()
                                     else vpnPermissionLauncher.launch(permissionIntent)
-                                }, modifier = Modifier.fillMaxWidth().height(58.dp), shape = RoundedCornerShape(14.dp)) {
-                                    Icon(Icons.Default.Download, null); Spacer(Modifier.width(8.dp)); Text("EXTRAER", fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                                }, enabled = !captureActive, modifier = Modifier.fillMaxWidth().height(58.dp), shape = RoundedCornerShape(14.dp)) {
+                                    Icon(Icons.Default.Download, null); Spacer(Modifier.width(8.dp)); Text(if (captureActive) "EN PROCESO" else "INICIAR CAPTURA", fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                                }
+                                if (captureActive) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Text("● CAPTURA ACTIVA EN SEGUNDO PLANO", color = MaterialTheme.colorScheme.primary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                        Spacer(Modifier.weight(1f))
+                                        OutlinedButton(onClick = {
+                                            context.startForegroundService(Intent(context, LocalCaptureVpnService::class.java).setAction(LocalCaptureVpnService.ACTION_STOP))
+                                        }) { Text("DETENER") }
+                                    }
                                 }
                                 Text("El botón no intercepta ni bloquea la conexión de la tablet.", fontSize = 11.sp, color = Color.LightGray)
                             }
