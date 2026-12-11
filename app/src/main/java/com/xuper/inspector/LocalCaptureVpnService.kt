@@ -12,15 +12,17 @@ import androidx.core.app.NotificationCompat
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Experimental packet observer. It reads IPv4 packet headers and clear DNS query names.
- * It does NOT decrypt TLS/HTTPS.
- *
- * SAFETY: this prototype routes traffic into the TUN interface but does not yet forward
- * packets to the network. Do not expose a user-facing Start button until forwarding is
- * implemented, otherwise the selected app's connectivity will be interrupted.
+ * DNS-only capture: only traffic to the private DNS endpoint enters this VPN.
+ * All other app traffic stays on Android's ordinary network path.
+ * DNS is relayed to Cloudflare using a socket protected from this VPN.
+ * TLS/HTTPS and DNS-over-HTTPS payloads are not decrypted or inspected.
  */
 class LocalCaptureVpnService : VpnService() {
     private var tunnel: ParcelFileDescriptor? = null
@@ -37,42 +39,79 @@ class LocalCaptureVpnService : VpnService() {
     private fun startCapture(targetPackage: String) {
         if (running.get()) return
         try {
-            val builder = Builder().setSession("Xuper Inspector").setMtu(1500)
-                .addAddress("10.77.0.1", 32).addRoute("0.0.0.0", 0)
-            if (targetPackage.isNotBlank()) builder.addAllowedApplication(targetPackage)
+            val builder = Builder()
+                .setSession("Xuper Inspector - DNS")
+                .setMtu(1500)
+                .addAddress(VPN_ADDRESS, 30)
+                .addRoute(DNS_VPN_ADDRESS, 32)
+                .addDnsServer(DNS_VPN_ADDRESS)
+            if (targetPackage.isNotBlank()) {
+                packageManager.getApplicationInfo(targetPackage, 0)
+                builder.addAllowedApplication(targetPackage)
+            }
             tunnel = builder.establish()
             if (tunnel == null) {
-                CaptureStore.add(this, "ERROR", "Android no permitió establecer la VPN")
+                CaptureStore.add(this, "ERROR", "Android no permitió establecer la captura DNS")
                 stopSelf()
                 return
             }
             running.set(true)
             CaptureStore.active = true
             startForeground(NOTIFICATION_ID, buildNotification())
-            CaptureStore.add(this, "INFO", "VPN experimental iniciada; paquete: " +
-                targetPackage.ifBlank { "todo el dispositivo" })
-            Thread({ readPackets() }, "XuperInspector-PacketReader").start()
+            CaptureStore.add(this, "INFO", "Captura DNS iniciada. Aplicación: " +
+                targetPackage.ifBlank { "todas las aplicaciones" })
+            Thread({ readDnsPackets() }, "XuperInspector-DNS").start()
         } catch (error: Exception) {
             CaptureStore.add(this, "ERROR", "No se pudo iniciar: " + error.message)
             stopCapture()
         }
     }
 
-    private fun readPackets() {
+    private fun readDnsPackets() {
         val descriptor = tunnel ?: return
         val input = FileInputStream(descriptor.fileDescriptor)
+        val output = FileOutputStream(descriptor.fileDescriptor)
         val buffer = ByteArray(32767)
         try {
             while (running.get()) {
                 val count = input.read(buffer)
-                if (count > 0) {
-                    PacketSummary.describe(buffer, count)?.let { CaptureStore.add(this, it.first, it.second) }
+                if (count <= 0) continue
+                val query = DnsPacket.parseQuery(buffer, count) ?: continue
+                val response = relayDns(query)
+                if (response != null && running.get()) {
+                    output.write(response)
+                    output.flush()
+                    CaptureStore.add(this, "DNS", "Consulta " + DnsPacket.queryName(query.payload) +
+                        " · " + query.payload.size + " bytes")
+                } else {
+                    CaptureStore.add(this, "ERROR", "Sin respuesta DNS para " + DnsPacket.queryName(query.payload))
                 }
             }
         } catch (error: Exception) {
-            if (running.get()) CaptureStore.add(this, "ERROR", "Lectura interrumpida: " + error.message)
+            if (running.get()) CaptureStore.add(this, "ERROR", "Captura DNS interrumpida: " + error.message)
         } finally {
             try { input.close() } catch (_: Exception) {}
+        }
+    }
+
+    private fun relayDns(query: DnsPacket.Query): ByteArray? {
+        val socket = DatagramSocket(null)
+        try {
+            if (!protect(socket)) {
+                CaptureStore.add(this, "ERROR", "No se pudo proteger el socket DNS contra el bucle VPN")
+                return null
+            }
+            socket.bind(InetSocketAddress(0))
+            socket.soTimeout = 3500
+            val upstream = InetAddress.getByName(UPSTREAM_DNS)
+            socket.send(DatagramPacket(query.payload, query.payload.size, upstream, 53))
+            val data = ByteArray(4096)
+            val packet = DatagramPacket(data, data.size)
+            socket.receive(packet)
+            val dnsResponse = packet.data.copyOf(packet.length)
+            return DnsPacket.buildIpv4UdpResponse(query, dnsResponse)
+        } finally {
+            socket.close()
         }
     }
 
@@ -90,17 +129,20 @@ class LocalCaptureVpnService : VpnService() {
         val channelId = "xuper_capture"
         if (Build.VERSION.SDK_INT >= 26) {
             getSystemService(NotificationManager::class.java).createNotificationChannel(
-                NotificationChannel(channelId, "Captura local", NotificationManager.IMPORTANCE_LOW)
+                NotificationChannel(channelId, "Captura DNS local", NotificationManager.IMPORTANCE_LOW)
             )
         }
-        val stopIntent = PendingIntent.getService(this, 2,
-            Intent(this, LocalCaptureVpnService::class.java).setAction(ACTION_STOP),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val stopIntent = PendingIntent.getService(
+            this, 2, Intent(this, LocalCaptureVpnService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
         return NotificationCompat.Builder(this, channelId)
             .setSmallIcon(android.R.drawable.stat_sys_download_done)
-            .setContentTitle("Xuper Inspector").setContentText("Captura experimental activa")
+            .setContentTitle("Xuper Inspector")
+            .setContentText("Captura DNS local activa")
             .setOngoing(true)
-            .addAction(android.R.drawable.ic_media_pause, "Detener", stopIntent).build()
+            .addAction(android.R.drawable.ic_media_pause, "Detener", stopIntent)
+            .build()
     }
 
     override fun onRevoke() {
@@ -113,50 +155,88 @@ class LocalCaptureVpnService : VpnService() {
         const val ACTION_STOP = "com.xuper.inspector.STOP_CAPTURE"
         const val EXTRA_PACKAGE = "target_package"
         private const val NOTIFICATION_ID = 771
+        private const val VPN_ADDRESS = "10.77.0.1"
+        private const val DNS_VPN_ADDRESS = "10.77.0.2"
+        private const val UPSTREAM_DNS = "1.1.1.1"
     }
 }
 
-object PacketSummary {
-    fun describe(packet: ByteArray, length: Int): Pair<String, String>? {
-        if (length < 20) return null
-        val version = (packet[0].toInt() ushr 4) and 15
-        if (version != 4) return "PACKET" to ("Paquete IPv" + version + " (" + length + " bytes); IPv6 pendiente")
-        val header = (packet[0].toInt() and 15) * 4
-        if (header < 20 || length < header) return null
-        val protocol = packet[9].toInt() and 255
-        val source = (0..3).joinToString(".") { (packet[12 + it].toInt() and 255).toString() }
-        val destination = (0..3).joinToString(".") { (packet[16 + it].toInt() and 255).toString() }
-        val protocolName = when (protocol) { 6 -> "TCP"; 17 -> "UDP"; 1 -> "ICMP"; else -> "IP" }
-        var sourcePort = 0
-        var destinationPort = 0
-        if ((protocol == 6 || protocol == 17) && length >= header + 4) {
-            sourcePort = ((packet[header].toInt() and 255) shl 8) or (packet[header + 1].toInt() and 255)
-            destinationPort = ((packet[header + 2].toInt() and 255) shl 8) or (packet[header + 3].toInt() and 255)
-        }
-        val summary = "$protocolName $source:$sourcePort → $destination:$destinationPort · $length bytes"
-        if (protocol == 17 && (sourcePort == 53 || destinationPort == 53)) {
-            DnsParser.queryName(packet, header + 8, length)?.let {
-                return "DNS" to "$summary · consulta $it"
-            }
-        }
-        return protocolName to summary
-    }
-}
+object DnsPacket {
+    data class Query(val sourceIp: ByteArray, val destinationIp: ByteArray, val sourcePort: Int, val payload: ByteArray)
 
-object DnsParser {
-    fun queryName(packet: ByteArray, start: Int, length: Int): String? {
-        if (start + 12 >= length) return null
-        var offset = start + 12
+    fun parseQuery(packet: ByteArray, length: Int): Query? {
+        if (length < 28 || ((packet[0].toInt() ushr 4) and 15) != 4) return null
+        val ipHeaderLength = (packet[0].toInt() and 15) * 4
+        if (ipHeaderLength < 20 || length < ipHeaderLength + 8) return null
+        if ((packet[9].toInt() and 255) != 17) return null
+        val fragment = (((packet[6].toInt() and 255) shl 8) or (packet[7].toInt() and 255)) and 0x1FFF
+        if (fragment != 0) return null
+        val destination = packet.copyOfRange(16, 20)
+        if (!destination.contentEquals(byteArrayOf(10, 77, 0, 2))) return null
+        val udpOffset = ipHeaderLength
+        if (u16(packet, udpOffset + 2) != 53) return null
+        val udpLength = u16(packet, udpOffset + 4)
+        if (udpLength < 20 || udpOffset + udpLength > length) return null
+        val payload = packet.copyOfRange(udpOffset + 8, udpOffset + udpLength)
+        if (payload.size < 12) return null
+        return Query(packet.copyOfRange(12, 16), destination, u16(packet, udpOffset), payload)
+    }
+
+    fun queryName(dns: ByteArray): String {
+        if (dns.size < 13) return "(consulta DNS)"
+        var offset = 12
         val labels = mutableListOf<String>()
-        while (offset < length) {
-            val size = packet[offset++].toInt() and 255
+        while (offset < dns.size) {
+            val size = dns[offset++].toInt() and 255
             if (size == 0) break
-            if ((size and 192) != 0 || offset + size > length) return null
-            labels.add(String(packet, offset, size, Charsets.US_ASCII))
+            if ((size and 192) != 0 || offset + size > dns.size) return "(consulta DNS)"
+            labels.add(String(dns, offset, size, Charsets.US_ASCII))
             offset += size
-            if (labels.size > 20) return null
+            if (labels.size > 20) return "(consulta DNS)"
         }
-        return labels.joinToString(".").takeIf { it.isNotBlank() }
+        return labels.joinToString(".").ifBlank { "(consulta DNS)" }
+    }
+
+    fun buildIpv4UdpResponse(query: Query, dnsResponse: ByteArray): ByteArray {
+        val udpLength = 8 + dnsResponse.size
+        val result = ByteArray(20 + udpLength)
+        result[0] = 0x45
+        result[1] = 0
+        put16(result, 2, result.size)
+        put16(result, 4, 0)
+        put16(result, 6, 0x4000)
+        result[8] = 64
+        result[9] = 17
+        query.destinationIp.copyInto(result, 12)
+        query.sourceIp.copyInto(result, 16)
+        put16(result, 10, checksum(result, 0, 20))
+        put16(result, 20, 53)
+        put16(result, 22, query.sourcePort)
+        put16(result, 24, udpLength)
+        put16(result, 26, 0)
+        dnsResponse.copyInto(result, 28)
+        return result
+    }
+
+    private fun u16(data: ByteArray, offset: Int): Int =
+        ((data[offset].toInt() and 255) shl 8) or (data[offset + 1].toInt() and 255)
+
+    private fun put16(data: ByteArray, offset: Int, value: Int) {
+        data[offset] = (value ushr 8).toByte()
+        data[offset + 1] = value.toByte()
+    }
+
+    private fun checksum(data: ByteArray, offset: Int, length: Int): Int {
+        var sum = 0L
+        var i = offset
+        while (i < offset + length) {
+            val word = ((data[i].toInt() and 255) shl 8) or
+                if (i + 1 < offset + length) (data[i + 1].toInt() and 255) else 0
+            sum += word.toLong()
+            i += 2
+        }
+        while ((sum ushr 16) != 0L) sum = (sum and 0xFFFF) + (sum ushr 16)
+        return sum.inv().toInt() and 0xFFFF
     }
 }
 
@@ -165,19 +245,16 @@ object CaptureStore {
     private const val LOG = "capture-log.jsonl"
 
     @Synchronized fun add(context: android.content.Context, type: String, detail: String) {
-        val escaped = detail.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ")
-        val line = "{\"time\":" + System.currentTimeMillis() + ",\"type\":\"" + type +
-            "\",\"detail\":\"" + escaped + "\"}\n"
-        try {
-            FileOutputStream(File(context.filesDir, LOG), true).bufferedWriter().use { it.write(line) }
-        } catch (_: Exception) {}
+        val escaped = detail.replace("\\\\", "\\\\\\\\").replace("\\"", "\\\\\\"").replace("\\n", " ")
+        val line = "{\\"time\\":" + System.currentTimeMillis() + ",\\"type\\":\\"" + type +
+            "\\",\\"detail\\":\\"" + escaped + "\\"}\\n"
+        try { FileOutputStream(File(context.filesDir, LOG), true).bufferedWriter().use { it.write(line) } }
+        catch (_: Exception) {}
     }
 
     fun read(context: android.content.Context): String =
         try { File(context.filesDir, LOG).takeIf { it.exists() }?.readText().orEmpty() }
         catch (_: Exception) {}
 
-    @Synchronized fun clear(context: android.content.Context) {
-        File(context.filesDir, LOG).delete()
-    }
+    @Synchronized fun clear(context: android.content.Context) { File(context.filesDir, LOG).delete() }
 }
