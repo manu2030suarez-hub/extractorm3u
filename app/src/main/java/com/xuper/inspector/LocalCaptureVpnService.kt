@@ -98,7 +98,7 @@ class LocalCaptureVpnService : VpnService() {
             }
             running.set(true)
             CaptureStore.setActive(this, true)
-            CaptureStore.add(this, "INFO", "Captura DNS iniciada en segundo plano. Aplicación: "
+            CaptureStore.add(this, "INFO", "Captura DNS iniciada en segundo plano. Aplicación: " +
                 targetPackage.ifBlank { "todas las aplicaciones" })
             Thread({ readDnsPackets() }, "XuperInspector-DNS").start()
         } catch (error: Exception) {
