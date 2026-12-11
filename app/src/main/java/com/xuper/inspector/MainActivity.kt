@@ -26,6 +26,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -51,10 +52,11 @@ fun XuperInspectorApp() {
     var sourceName by remember { mutableStateOf("Ninguna lista cargada") }
     var query by remember { mutableStateOf("") }
     var playlistUrl by remember { mutableStateOf("") }
-    var xtreamServer by remember { mutableStateOf("") }
-    var xtreamUsername by remember { mutableStateOf("") }
-    var xtreamPassword by remember { mutableStateOf("") }
-    var allowInsecureXtream by remember { mutableStateOf(false) }
+    val savedXtream = remember { XtreamCredentialStore.load(context) }
+    var xtreamServer by remember { mutableStateOf(savedXtream.server) }
+    var xtreamUsername by remember { mutableStateOf(savedXtream.username) }
+    var xtreamPassword by remember { mutableStateOf(savedXtream.password) }
+    var allowInsecureXtream by remember { mutableStateOf(savedXtream.allowInsecureHttp) }
     var remoteLoading by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("Listo para analizar archivos locales") }
     var selected by remember { mutableStateOf("Inicio") }
@@ -233,7 +235,7 @@ fun XuperInspectorApp() {
                                 OutlinedTextField(value = xtreamUsername, onValueChange = { xtreamUsername = it }, modifier = Modifier.fillMaxWidth(),
                                     label = { Text("Usuario") }, singleLine = true)
                                 OutlinedTextField(value = xtreamPassword, onValueChange = { xtreamPassword = it }, modifier = Modifier.fillMaxWidth(),
-                                    label = { Text("Contraseña") }, singleLine = true)
+                                    label = { Text("Contraseña") }, visualTransformation = PasswordVisualTransformation(), singleLine = true)
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Checkbox(checked = allowInsecureXtream, onCheckedChange = { allowInsecureXtream = it })
                                     Text("Permitir HTTP sin cifrar (menos seguro)", fontSize = 12.sp, color = Color(0xFFFFC978))
@@ -243,6 +245,14 @@ fun XuperInspectorApp() {
                                         remoteLoading = true
                                         status = "Consultando API IPTV y obteniendo categorías y canales…"
                                         try {
+                                            withContext(Dispatchers.IO) {
+                                                XtreamCredentialStore.save(context, SavedXtreamCredentials(
+                                                    server = xtreamServer.trim(),
+                                                    username = xtreamUsername.trim(),
+                                                    password = xtreamPassword,
+                                                    allowInsecureHttp = allowInsecureXtream
+                                                ))
+                                            }
                                             val loaded = withContext(Dispatchers.IO) {
                                                 XtreamApiReader.read(xtreamServer, xtreamUsername, xtreamPassword, allowInsecureXtream)
                                             }
@@ -259,7 +269,14 @@ fun XuperInspectorApp() {
                                     modifier = Modifier.fillMaxWidth()) {
                                     Text(if (remoteLoading) "CONECTANDO…" else "OBTENER CANALES")
                                 }
-                                Text("Nota: con HTTP, usuario y contraseña viajan sin cifrar. Usa HTTPS siempre que el servidor lo permita.", fontSize = 11.sp, color = Color(0xFFFFC978))
+                                Text("Xuper recordará estos datos cifrados en este dispositivo después de la primera conexión. No se guardan en GitHub.", fontSize = 11.sp, color = MaterialTheme.colorScheme.primary)
+                                OutlinedButton(onClick = {
+                                    XtreamCredentialStore.clear(context)
+                                    xtreamUsername = ""
+                                    xtreamPassword = ""
+                                    status = "Credenciales guardadas eliminadas de este dispositivo."
+                                }, modifier = Modifier.fillMaxWidth()) { Text("BORRAR CREDENCIALES GUARDADAS") }
+                                Text("Nota: este servidor usa HTTP; usuario y contraseña viajan sin cifrar. Si el proveedor ofrece HTTPS, úsalo.", fontSize = 11.sp, color = Color(0xFFFFC978))
                             }
                         }
                     }
