@@ -244,7 +244,7 @@ fun XuperInspectorApp() {
                         Text(status, fontSize = 12.sp, color = Color.LightGray)
                     }
                     item {
-                        Text("La captura actual registra DNS tradicional (UDP/53) y reenvía las consultas a 1.1.1.1. No captura DoH/DoT, no descifra HTTPS/TLS ni accede a cuerpos cifrados. No elude DRM, autenticación ni certificate pinning.", fontSize = 11.sp, color = Color(0xFFFFC978))
+                        Text("La captura actual registra DNS tradicional (UDP/53) y reenvía las consultas al DNS que ya utiliza Android. No captura DoH/DoT, no descifra HTTPS/TLS ni accede a cuerpos cifrados. No elude DRM, autenticación ni certificate pinning.", fontSize = 11.sp, color = Color(0xFFFFC978))
                     }
                 }
             }
