@@ -1,6 +1,10 @@
 package com.xuper.inspector
 
+import android.app.Activity
+import android.content.Intent
+import android.net.VpnService
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -21,6 +25,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.font.FontFamily
+import kotlinx.coroutines.delay
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
@@ -43,6 +49,30 @@ fun XuperInspectorApp() {
     var status by remember { mutableStateOf("Listo para analizar archivos locales") }
     var selected by remember { mutableStateOf("Inicio") }
     var drawer by remember { mutableStateOf(false) }
+    var targetPackage by remember { mutableStateOf("") }
+    var captureLines by remember { mutableStateOf(CaptureStore.read(context).lines().filter { it.isNotBlank() }.takeLast(100)) }
+    var captureActive by remember { mutableStateOf(CaptureStore.isActive(context)) }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(1000)
+            captureActive = CaptureStore.isActive(context)
+            captureLines = CaptureStore.read(context).lines().filter { it.isNotBlank() }.takeLast(100)
+        }
+    }
+
+    val startCaptureService: () -> Unit = {
+        val serviceIntent = Intent(context, LocalCaptureVpnService::class.java)
+            .setAction(LocalCaptureVpnService.ACTION_START)
+            .putExtra(LocalCaptureVpnService.EXTRA_PACKAGE, targetPackage.trim())
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(serviceIntent)
+        else context.startService(serviceIntent)
+        status = "Iniciando captura DNS… La notificación de Xuper Inspector confirmará que sigue activa al salir de esta pantalla."
+    }
+    val vpnPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode == Activity.RESULT_OK) startCaptureService()
+        else status = "Permiso VPN cancelado; no se inició la captura."
+    }
 
     val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri != null) {
@@ -98,10 +128,20 @@ fun XuperInspectorApp() {
                                     Text("Origen: Xuper (selección manual)", fontWeight = FontWeight.SemiBold)
                                 }
                                 Button(onClick = {
-                                    status = "La extracción directa desde Xuper no está habilitada: el tráfico HTTPS no revela el contenido de las listas. Importa un archivo M3U o un registro de texto autorizado."
-                                    Toast.makeText(context, "La extracción directa desde Xuper requiere un capturador VPN con reenvío seguro.", Toast.LENGTH_LONG).show()
-                                }, modifier = Modifier.fillMaxWidth().height(58.dp), shape = RoundedCornerShape(14.dp)) {
-                                    Icon(Icons.Default.Download, null); Spacer(Modifier.width(8.dp)); Text("EXTRAER", fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                                    val permissionIntent = VpnService.prepare(context)
+                                    if (permissionIntent == null) startCaptureService()
+                                    else vpnPermissionLauncher.launch(permissionIntent)
+                                }, enabled = !captureActive, modifier = Modifier.fillMaxWidth().height(58.dp), shape = RoundedCornerShape(14.dp)) {
+                                    Icon(Icons.Default.Download, null); Spacer(Modifier.width(8.dp)); Text(if (captureActive) "EN PROCESO" else "INICIAR CAPTURA", fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                                }
+                                if (captureActive) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Text("● CAPTURA ACTIVA EN SEGUNDO PLANO", color = MaterialTheme.colorScheme.primary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                        Spacer(Modifier.weight(1f))
+                                        OutlinedButton(onClick = {
+                                            context.startForegroundService(Intent(context, LocalCaptureVpnService::class.java).setAction(LocalCaptureVpnService.ACTION_STOP))
+                                        }) { Text("DETENER") }
+                                    }
                                 }
                                 Text("El botón no intercepta ni bloquea la conexión de la tablet.", fontSize = 11.sp, color = Color.LightGray)
                             }
@@ -143,11 +183,77 @@ fun XuperInspectorApp() {
                         }
                     }
                     item {
+                        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                            shape = RoundedCornerShape(18.dp)) {
+                            Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Text("CAPTURA DNS LOCAL", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
+                                Text("Registra dominios consultados por DNS tradicional y reenvía las consultas al DNS actual del dispositivo. El resto del tráfico continúa por la conexión normal. Si DNS privado/DoT u otra VPN están activos, la captura se cancela para respetar esa configuración.",
+                                    fontSize = 12.sp, color = Color.LightGray)
+                                OutlinedTextField(
+                                    value = targetPackage,
+                                    onValueChange = { targetPackage = it },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    label = { Text("Paquete de Xuper (opcional)") },
+                                    placeholder = { Text("vacío = todas las aplicaciones") },
+                                    singleLine = true
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(onClick = {
+                                        val permissionIntent = VpnService.prepare(context)
+                                        if (permissionIntent == null) startCaptureService()
+                                        else vpnPermissionLauncher.launch(permissionIntent)
+                                    }, enabled = !captureActive, modifier = Modifier.weight(1f)) { Text(if (captureActive) "En proceso" else "Iniciar") }
+                                    OutlinedButton(onClick = {
+                                        context.startForegroundService(Intent(context, LocalCaptureVpnService::class.java)
+                                            .setAction(LocalCaptureVpnService.ACTION_STOP))
+                                        status = "Detención solicitada."
+                                    }, enabled = captureActive, modifier = Modifier.weight(1f)) { Text("Detener") }
+                                }
+                                Text(if (captureActive) "● Captura activa · puedes salir y abrir Xuper" else "○ Captura detenida",
+                                    fontSize = 12.sp,
+                                    color = if (captureActive) MaterialTheme.colorScheme.primary else Color.LightGray)
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    TextButton(onClick = {
+                                        captureLines = CaptureStore.read(context).lines().filter { it.isNotBlank() }.takeLast(100)
+                                    }) { Text("Actualizar") }
+                                    TextButton(onClick = {
+                                        if (CaptureStore.read(context).isBlank()) status = "Todavía no hay registros para exportar."
+                                        else {
+                                            val send = Intent(Intent.ACTION_SEND).setType("application/json").putExtra(Intent.EXTRA_TEXT, CaptureStore.asJson(context))
+                                            context.startActivity(Intent.createChooser(send, "Exportar captura JSON"))
+                                        }
+                                    }) { Text("JSON") }
+                                    TextButton(onClick = {
+                                        if (CaptureStore.read(context).isBlank()) status = "Todavía no hay registros para exportar."
+                                        else {
+                                            val send = Intent(Intent.ACTION_SEND).setType("text/csv").putExtra(Intent.EXTRA_TEXT, CaptureStore.asCsv(context))
+                                            context.startActivity(Intent.createChooser(send, "Exportar captura CSV"))
+                                        }
+                                    }) { Text("CSV") }
+                                    TextButton(onClick = {
+                                        if (CaptureStore.read(context).isBlank()) status = "Todavía no hay registros para exportar."
+                                        else {
+                                            val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, CaptureStore.asText(context))
+                                            context.startActivity(Intent.createChooser(send, "Exportar captura TXT"))
+                                        }
+                                    }) { Text("TXT") }
+                                }
+                                Text(captureLines.takeLast(10).joinToString("\n"), fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace, color = Color.LightGray)
+                                OutlinedButton(onClick = {
+                                    CaptureStore.clear(context)
+                                    captureLines = emptyList()
+                                    status = "Registro local borrado."
+                                }, modifier = Modifier.fillMaxWidth()) { Text("Borrar registro") }
+                            }
+                        }
+                    }
+                    item {
                         Text("ESTADO", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
                         Text(status, fontSize = 12.sp, color = Color.LightGray)
                     }
                     item {
-                        Text("Aviso: esta versión administra archivos M3U locales. No descifra HTTPS, no elude DRM/autenticación y todavía no incluye captura VPN ni importación PCAP.", fontSize = 11.sp, color = Color(0xFFFFC978))
+                        Text("La captura actual registra DNS tradicional (UDP/53) y reenvía las consultas al DNS que ya utiliza Android. No captura DoH/DoT, no descifra HTTPS/TLS ni accede a cuerpos cifrados. No elude DRM, autenticación ni certificate pinning.", fontSize = 11.sp, color = Color(0xFFFFC978))
                     }
                 }
             }
