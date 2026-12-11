@@ -178,7 +178,7 @@ fun XuperInspectorApp() {
                             shape = RoundedCornerShape(18.dp)) {
                             Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Text("CAPTURA DNS LOCAL", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
-                                Text("Registra dominios consultados por DNS tradicional y reenvía las consultas al DNS actual del dispositivo. El resto del tráfico continúa por la conexión normal. Si DNS privado/DoT está activo, la captura se cancela para respetar esa protección.",
+                                Text("Registra dominios consultados por DNS tradicional y reenvía las consultas al DNS actual del dispositivo. El resto del tráfico continúa por la conexión normal. Si DNS privado/DoT u otra VPN están activos, la captura se cancela para respetar esa configuración.",
                                     fontSize = 12.sp, color = Color.LightGray)
                                 OutlinedTextField(
                                     value = targetPackage,
