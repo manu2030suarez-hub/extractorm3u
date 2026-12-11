@@ -26,7 +26,7 @@ object XtreamApiReader {
             require(status.isBlank() || status.equals("Active", true)) { "La cuenta no está activa: $status" }
         }
 
-        val categoriesJson = requestJson(endpoint(base, "player_api.php", username, password, "get_live_categories"))
+        val categoriesJson = requestArray(endpoint(base, "player_api.php", username, password, "get_live_categories"))
         val streamsJson = requestArray(endpoint(base, "player_api.php", username, password, "get_live_streams"))
         val categoryNames = mutableMapOf<String, String>()
         for (i in 0 until categoriesJson.length()) {
