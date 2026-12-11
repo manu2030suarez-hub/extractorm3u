@@ -2,7 +2,7 @@ name: Android APK # DNS capture feature build
 
 on:
   push:
-    branches: [ main, feature/local-network-capture ]
+    branches: [ main, feature/local-network-capture, feature/m3u-parser-json-export ]
   pull_request:
     branches: [ main ]
   workflow_dispatch:
