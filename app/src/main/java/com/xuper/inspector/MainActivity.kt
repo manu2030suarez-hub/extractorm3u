@@ -51,12 +51,12 @@ fun XuperInspectorApp() {
     var drawer by remember { mutableStateOf(false) }
     var targetPackage by remember { mutableStateOf("") }
     var captureLines by remember { mutableStateOf(CaptureStore.read(context).lines().filter { it.isNotBlank() }.takeLast(100)) }
-    var captureActive by remember { mutableStateOf(CaptureStore.active) }
+    var captureActive by remember { mutableStateOf(CaptureStore.isActive(context)) }
 
     LaunchedEffect(Unit) {
         while (true) {
             delay(1000)
-            captureActive = CaptureStore.active
+            captureActive = CaptureStore.isActive(context)
             captureLines = CaptureStore.read(context).lines().filter { it.isNotBlank() }.takeLast(100)
         }
     }
@@ -67,7 +67,7 @@ fun XuperInspectorApp() {
             .putExtra(LocalCaptureVpnService.EXTRA_PACKAGE, targetPackage.trim())
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(serviceIntent)
         else context.startService(serviceIntent)
-        status = "Captura DNS solicitada. Revisa el registro para confirmar actividad."
+        status = "Iniciando captura DNS… La notificación de Xuper Inspector confirmará que sigue activa al salir de esta pantalla."
     }
     val vpnPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         if (result.resultCode == Activity.RESULT_OK) startCaptureService()
@@ -193,14 +193,14 @@ fun XuperInspectorApp() {
                                         val permissionIntent = VpnService.prepare(context)
                                         if (permissionIntent == null) startCaptureService()
                                         else vpnPermissionLauncher.launch(permissionIntent)
-                                    }, modifier = Modifier.weight(1f)) { Text("Iniciar") }
+                                    }, enabled = !captureActive, modifier = Modifier.weight(1f)) { Text(if (captureActive) "En proceso" else "Iniciar") }
                                     OutlinedButton(onClick = {
-                                        context.startService(Intent(context, LocalCaptureVpnService::class.java)
+                                        context.startForegroundService(Intent(context, LocalCaptureVpnService::class.java)
                                             .setAction(LocalCaptureVpnService.ACTION_STOP))
                                         status = "Detención solicitada."
-                                    }, modifier = Modifier.weight(1f)) { Text("Detener") }
+                                    }, enabled = captureActive, modifier = Modifier.weight(1f)) { Text("Detener") }
                                 }
-                                Text(if (captureActive) "● Captura activa" else "○ Captura detenida",
+                                Text(if (captureActive) "● Captura activa · puedes salir y abrir Xuper" else "○ Captura detenida",
                                     fontSize = 12.sp,
                                     color = if (captureActive) MaterialTheme.colorScheme.primary else Color.LightGray)
                                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
