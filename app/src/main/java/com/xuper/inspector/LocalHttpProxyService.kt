@@ -252,6 +252,6 @@ object ProxyCaptureStore {
         try { FileOutputStream(File(context.filesDir, LOG), true).bufferedWriter().use { it.write(line) } } catch (_: Exception) {}
     }
     fun read(context: android.content.Context): String =
-        try { File(context.filesDir, LOG).takeIf { it.exists() }?.readText().orEmpty() } catch (_: Exception) {}
+        try { File(context.filesDir, LOG).takeIf { it.exists() }?.readText().orEmpty() } catch (_: Exception) { "" }
     @Synchronized fun clear(context: android.content.Context) { File(context.filesDir, LOG).delete() }
 }
