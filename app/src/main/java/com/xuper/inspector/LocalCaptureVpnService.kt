@@ -53,6 +53,7 @@ class LocalCaptureVpnService : VpnService() {
 
     private fun startCapture(targetPackage: String) {
         if (running.get()) return
+        CaptureStore.setActive(this, false)
         try {
             val connectivity = getSystemService(ConnectivityManager::class.java)
             val network = connectivity.activeNetwork
