@@ -22,3 +22,6 @@ La rama `feature/local-network-capture` añade un servicio Android `VpnService` 
 La captura puede limitarse a un paquete Android indicado por el usuario. Si el campo se deja vacío, se aplica a todas las aplicaciones. Esta función no inspecciona DNS-over-HTTPS (DoH) ni DNS-over-TLS (DoT), no descifra HTTPS/TLS ni obtiene cuerpos de respuesta HTTP. Tampoco elude DRM, autenticación o certificate pinning. La compatibilidad depende de que Xuper utilice DNS tradicional y respete el DNS configurado por Android.
 
 Esta implementación es experimental y requiere pruebas en un dispositivo real antes de considerarse estable.
+
+## Pruebas automatizadas
+La rama incluye pruebas unitarias de parseo DNS, validación del endpoint virtual y construcción de respuestas IPv4/UDP. Se ejecutan con `gradle testDebugUnitTest` junto con la compilación de APK.
