@@ -65,12 +65,16 @@ fun XuperInspectorApp() {
     var targetPackage by remember { mutableStateOf("") }
     var captureLines by remember { mutableStateOf(CaptureStore.read(context).lines().filter { it.isNotBlank() }.takeLast(100)) }
     var captureActive by remember { mutableStateOf(CaptureStore.isActive(context)) }
+    var proxyActive by remember { mutableStateOf(ProxyCaptureStore.isActive(context)) }
+    var proxyLines by remember { mutableStateOf(ProxyCaptureStore.read(context).lines().filter { it.isNotBlank() }.takeLast(100)) }
 
     LaunchedEffect(Unit) {
         while (true) {
             delay(1000)
             captureActive = CaptureStore.isActive(context)
             captureLines = CaptureStore.read(context).lines().filter { it.isNotBlank() }.takeLast(100)
+            proxyActive = ProxyCaptureStore.isActive(context)
+            proxyLines = ProxyCaptureStore.read(context).lines().filter { it.isNotBlank() }.takeLast(100)
         }
     }
 
