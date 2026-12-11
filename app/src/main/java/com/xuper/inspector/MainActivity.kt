@@ -26,6 +26,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.font.FontFamily
+import kotlinx.coroutines.delay
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
@@ -50,6 +51,15 @@ fun XuperInspectorApp() {
     var drawer by remember { mutableStateOf(false) }
     var targetPackage by remember { mutableStateOf("") }
     var captureLines by remember { mutableStateOf(CaptureStore.read(context).lines().filter { it.isNotBlank() }.takeLast(100)) }
+    var captureActive by remember { mutableStateOf(CaptureStore.active) }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(1000)
+            captureActive = CaptureStore.active
+            captureLines = CaptureStore.read(context).lines().filter { it.isNotBlank() }.takeLast(100)
+        }
+    }
 
     val startCaptureService: () -> Unit = {
         val serviceIntent = Intent(context, LocalCaptureVpnService::class.java)
@@ -190,9 +200,9 @@ fun XuperInspectorApp() {
                                         status = "Detención solicitada."
                                     }, modifier = Modifier.weight(1f)) { Text("Detener") }
                                 }
-                                Text(if (CaptureStore.active) "● Captura activa" else "○ Captura detenida",
+                                Text(if (captureActive) "● Captura activa" else "○ Captura detenida",
                                     fontSize = 12.sp,
-                                    color = if (CaptureStore.active) MaterialTheme.colorScheme.primary else Color.LightGray)
+                                    color = if (captureActive) MaterialTheme.colorScheme.primary else Color.LightGray)
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     TextButton(onClick = {
                                         captureLines = CaptureStore.read(context).lines()
