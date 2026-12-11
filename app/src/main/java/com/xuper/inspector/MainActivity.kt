@@ -52,6 +52,7 @@ fun XuperInspectorApp() {
     var sourceName by remember { mutableStateOf("Ninguna lista cargada") }
     var query by remember { mutableStateOf("") }
     var playlistUrl by remember { mutableStateOf("") }
+    var jsonApiUrl by remember { mutableStateOf("") }
     val savedXtream = remember { XtreamCredentialStore.load(context) }
     var xtreamServer by remember { mutableStateOf(savedXtream.server) }
     var xtreamUsername by remember { mutableStateOf(savedXtream.username) }
@@ -220,6 +221,34 @@ fun XuperInspectorApp() {
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
                                     Text(if (remoteLoading) "LEYENDO…" else "LEER LISTA")
+                                }
+                            }
+                        }
+                    }
+                    item {
+                        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                            shape = RoundedCornerShape(18.dp)) {
+                            Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("INSPECCIONAR RESPUESTA PHP / JSON", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
+                                Text("Pega una URL HTTPS autorizada que devuelva JSON. Xuper buscará listas de canales y campos habituales de nombre, categoría, logo y URL.", fontSize = 12.sp, color = Color.LightGray)
+                                OutlinedTextField(value = jsonApiUrl, onValueChange = { jsonApiUrl = it },
+                                    modifier = Modifier.fillMaxWidth(), label = { Text("URL completa del endpoint PHP / JSON") },
+                                    placeholder = { Text("https://servidor/api/canales.php") }, singleLine = true)
+                                Button(onClick = {
+                                    scope.launch {
+                                        remoteLoading = true
+                                        status = "Consultando endpoint PHP/JSON autorizado…"
+                                        try {
+                                            val loaded = withContext(Dispatchers.IO) { JsonApiReader.read(jsonApiUrl) }
+                                            channels = loaded
+                                            sourceName = jsonApiUrl.substringBefore('?').substringAfterLast('/').ifBlank { "API JSON" }
+                                            status = "Respuesta JSON analizada: ${loaded.size} canales reconocidos."
+                                        } catch (error: Exception) {
+                                            status = "No se pudo analizar el endpoint: ${error.message ?: "respuesta no compatible"}"
+                                        } finally { remoteLoading = false }
+                                    }
+                                }, enabled = !remoteLoading && jsonApiUrl.isNotBlank(), modifier = Modifier.fillMaxWidth()) {
+                                    Text(if (remoteLoading) "ANALIZANDO…" else "ANALIZAR JSON Y EXTRAER CANALES")
                                 }
                             }
                         }
