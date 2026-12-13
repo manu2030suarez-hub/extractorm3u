@@ -2,7 +2,6 @@ package com.xuper.inspector
 
 import android.app.Activity
 import android.content.Intent
-import android.content.Context
 import android.net.VpnService
 import android.net.Uri
 import android.os.Build
@@ -540,13 +539,18 @@ fun XuperInspectorApp(saved: Pair<String, Playlist>? = null, incomingIntent: Int
                                 Text("Para leer rutas HTTPS en aplicaciones propias de prueba, estas deben confiar expresamente en la CA instalada. La instalación no garantiza compatibilidad con aplicaciones de terceros.", fontSize = 12.sp, color = Color.LightGray)
                                 Text("Fingerprint SHA-256: $caFingerprint", fontSize = 10.sp, fontFamily = FontFamily.Monospace, color = Color.LightGray, modifier = Modifier.clickable { copy(caFingerprint) })
                                 Button(onClick = {
-                                    try {
-                                        context.startActivity(CaStore.installIntent(context))
-                                        status = "Android abrió la instalación de Xuper Inspector CA. Sigue las instrucciones del sistema."
-                                    } catch (e: Exception) {
-                                        status = "No se pudo abrir la instalación del certificado: ${e.message}"
+                                    scope.launch {
+                                        try {
+                                            withContext(Dispatchers.IO) { CaStore.exportCaToDownloads(context) }
+                                            context.startActivity(Intent(android.provider.Settings.ACTION_SECURITY_SETTINGS))
+                                            status = "CA guardada en Descargas. En Seguridad > Cifrado y credenciales > Instalar un certificado > Certificado de CA, selecciona Xuper Inspector CA.crt."
+                                            Toast.makeText(context, "Certificado guardado en Descargas. Selecciónalo desde Ajustes.", Toast.LENGTH_LONG).show()
+                                        } catch (e: Exception) {
+                                            status = "No se pudo guardar el certificado: ${e.message}"
+                                            Toast.makeText(context, status, Toast.LENGTH_LONG).show()
+                                        }
                                     }
-                                }, modifier = Modifier.fillMaxWidth()) { Text("INSTALAR CERTIFICADO") }
+                                }, modifier = Modifier.fillMaxWidth()) { Text("GUARDAR E INSTALAR CERTIFICADO") }
                                 if (rootAvailable) {
                                     OutlinedButton(onClick = {
                                         scope.launch {
@@ -569,7 +573,6 @@ fun XuperInspectorApp(saved: Pair<String, Playlist>? = null, incomingIntent: Int
                                 }
                                 Text(if (proxyActive) "● Proxy escuchando en 127.0.0.1:8888" else "○ Proxy detenido",
                                     fontSize = 12.sp, color = if (proxyActive) MaterialTheme.colorScheme.primary else Color.LightGray)
-                                CertificadoHttpsCard(context)
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     TextButton(onClick = { proxyLines = ProxyCaptureStore.read(context).lines().filter { it.isNotBlank() }.takeLast(100) }) { Text("Actualizar") }
                                     TextButton(onClick = {
@@ -678,59 +681,6 @@ fun StatCard(label: String, value: String, modifier: Modifier = Modifier) {
         }
     }
 }
-
-@Composable
-fun CertificadoHttpsCard(context: Context) {
-    val scope = rememberCoroutineScope()
-    var fingerprint by remember { mutableStateOf<String?>(null) }
-    var hasRoot by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) {
-        fingerprint = runCatching { CaStore.fingerprint(context) }.getOrNull()
-        hasRoot = withContext(Dispatchers.IO) {
-            runCatching { Runtime.getRuntime().exec(arrayOf("su", "-c", "id")).waitFor() == 0 }
-                .getOrDefault(false)
-        }
-    }
-    Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF141E2B))) {
-        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("CERTIFICADO PARA HTTPS", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
-            Text(
-                "Para leer rutas HTTPS hay que instalar la CA de Xuper como certificado de usuario. Android te va a pedir PIN o huella.",
-                fontSize = 12.sp, color = Color.LightGray
-            )
-            Button(
-                onClick = {
-                    runCatching { context.startActivity(CaStore.installIntent(context)) }
-                        .onFailure { Toast.makeText(context, "No se pudo abrir el instalador", Toast.LENGTH_LONG).show() }
-                },
-                modifier = Modifier.fillMaxWidth()
-            ) { Text("INSTALAR CERTIFICADO") }
-            if (hasRoot) {
-                OutlinedButton(
-                    onClick = {
-                        scope.launch {
-                            val ok = withContext(Dispatchers.IO) { CaStore.installToSystem(context) }
-                            Toast.makeText(
-                                context,
-                                if (ok) "Instalado en el sistema. Reiniciá el equipo." else "Falló la instalación con root",
-                                Toast.LENGTH_LONG
-                            ).show()
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth()
-                ) { Text("INSTALAR EN EL SISTEMA (root)") }
-            }
-            fingerprint?.let {
-                Text("SHA-256: $it", fontSize = 10.sp, fontFamily = FontFamily.Monospace, color = Color.LightGray)
-            }
-            Text(
-                "Si la app destino no confía en certificados de usuario verás PINNING en el registro y seguirá en passthrough.",
-                fontSize = 11.sp, color = Color(0xFFFFC978)
-            )
-        }
-    }
-}
-
 
 fun parseM3u(input: String): List<Channel> = M3uParser.parse(input)
 
