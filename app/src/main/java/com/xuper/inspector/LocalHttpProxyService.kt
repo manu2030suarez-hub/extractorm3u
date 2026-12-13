@@ -3,278 +3,555 @@ package com.xuper.inspector
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.os.Build
 import android.os.IBinder
-import androidx.core.app.NotificationCompat
 import java.io.BufferedInputStream
-import java.io.File
-import java.io.FileOutputStream
+import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
-import java.net.URI
-import java.net.InetSocketAddress
+import java.security.SecureRandom
+import java.security.cert.X509Certificate
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.Semaphore
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.zip.GZIPInputStream
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
 
-/**
- * Explicit, loopback-only HTTP proxy for apps that honor Android's Wi-Fi proxy setting.
- * Plain HTTP requests expose their full URL. HTTPS CONNECT is tunneled unchanged;
- * only the CONNECT host is visible, never the encrypted path or body.
- */
 class LocalHttpProxyService : Service() {
-    private val running = AtomicBoolean(false)
-    private val connections = Semaphore(32)
-    @Volatile private var listener: ServerSocket? = null
+
+    companion object {
+        const val ACTION_START = "com.xuper.inspector.proxy.START"
+        const val ACTION_STOP = "com.xuper.inspector.proxy.STOP"
+        private const val PORT = 8888
+        private const val NOTIF_ID = 4242
+        private const val CHANNEL = "xuper_proxy"
+        private const val MAX_BODY = 2 * 1024 * 1024
+    }
+
+    @Volatile private var running = false
+    private var server: ServerSocket? = null
+    private var thread: Thread? = null
+    private val slots = Semaphore(32)
+    private val pool = Executors.newFixedThreadPool(8)
+    private val captured = AtomicInteger(0)
+    private val segments = ConcurrentHashMap<String, Int>()
+
+    private val segmentRegex = Regex("\\.(ts|m4s|aac|mp4|mp3|key)(\\?|$)", RegexOption.IGNORE_CASE)
+
+    private val trustAll: SSLSocketFactory by lazy {
+        val manager = object : X509TrustManager {
+            override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
+            override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
+            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+        }
+        SSLContext.getInstance("TLS")
+            .apply { init(null, arrayOf<TrustManager>(manager), SecureRandom()) }
+            .socketFactory
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        val manager = getSystemService(NotificationManager::class.java)
+        if (manager.getNotificationChannel(CHANNEL) == null) {
+            manager.createNotificationChannel(
+                NotificationChannel(CHANNEL, "Proxy de captura", NotificationManager.IMPORTANCE_LOW)
+            )
+        }
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
             stopProxy()
             return START_NOT_STICKY
         }
-        startForeground(NOTIFICATION_ID, notification())
-        if (running.compareAndSet(false, true)) {
-            Thread({ acceptLoop() }, "Xuper-HTTP-Proxy").start()
-        }
+        startProxy()
         return START_STICKY
     }
 
-    private fun acceptLoop() {
-        try {
-            val server = ServerSocket(PORT, 32, java.net.InetAddress.getByName("127.0.0.1"))
-            listener = server
-            ProxyCaptureStore.setActive(this, true)
-            ProxyCaptureStore.add(this, "INFO", "Proxy HTTP local activo en 127.0.0.1:$PORT. Configura el proxy Wi-Fi manual del teléfono.")
-            while (running.get()) {
-                val client = server.accept()
-                if (!connections.tryAcquire()) {
-                    try { client.close() } catch (_: Exception) {}
-                    continue
-                }
-                Thread({ try { handle(client) } finally { connections.release() } }, "Xuper-Proxy-Client").start()
-            }
-        } catch (e: Exception) {
-            if (running.get()) ProxyCaptureStore.add(this, "ERROR", "Proxy detenido: ${e.message}")
-        } finally {
-            ProxyCaptureStore.setActive(this, false)
-            stopSelf()
-        }
-    }
-
-    private fun handle(client: Socket) {
-        client.use { incoming ->
-            incoming.soTimeout = 20000
-            val input = BufferedInputStream(incoming.getInputStream())
-            val headerBytes = readHeader(input) ?: return
-            val headerText = String(headerBytes, Charsets.ISO_8859_1)
-            val lines = headerText.split("\r\n")
-            val request = lines.firstOrNull()?.split(" ", limit = 3) ?: return
-            if (request.size < 2) return
-            val method = request[0].uppercase()
-            val target = request[1]
-            if (method == "CONNECT") {
-                tunnelConnect(incoming, target)
-                return
-            }
+    private fun startProxy() {
+        if (running) return
+        running = true
+        ProxyCaptureStore.setActive(this, true)
+        startForegroundCompat(buildNotification(0))
+        thread = Thread {
             try {
-                val uri = URI(target)
-                val host = uri.host ?: headerValue(lines, "Host") ?: return
-                val port = if (uri.port > 0) uri.port else 80
-                val path = (uri.rawPath?.takeIf { it.isNotBlank() } ?: "/") +
-                    (uri.rawQuery?.let { "?$it" } ?: "")
-                val fullUrl = if (uri.scheme != null) uri.toASCIIString() else "http://$host$path"
-                ProxyCaptureStore.add(this, "HTTP", "$method $fullUrl")
-                getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification())
-                Socket().use { upstream ->
-                    upstream.connect(InetSocketAddress(host, port), 10000)
-                    upstream.soTimeout = 20000
-                    val out = upstream.getOutputStream()
-                    out.write("$method $path ${request.getOrElse(2) { "HTTP/1.1" }}\r\n".toByteArray(Charsets.ISO_8859_1))
-                    lines.drop(1).filter { it.isNotBlank() &&
-                        !it.startsWith("Proxy-Connection:", true) &&
-                        !it.startsWith("Proxy-Authorization:", true) &&
-                        !it.startsWith("Connection:", true)
-                    }.forEach { out.write((it + "\r\n").toByteArray(Charsets.ISO_8859_1)) }
-                    out.write("Connection: close\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
-                    val transferEncoding = headerValue(lines, "Transfer-Encoding").orEmpty()
-                    if (transferEncoding.contains("chunked", true)) copyChunked(input, out)
-                    else {
-                        val contentLength = headerValue(lines, "Content-Length")?.toLongOrNull() ?: 0L
-                        copyExactly(input, out, contentLength)
+                val socket = ServerSocket()
+                socket.reuseAddress = true
+                socket.bind(InetSocketAddress("127.0.0.1", PORT))
+                server = socket
+                while (running) {
+                    val client = socket.accept()
+                    if (!slots.tryAcquire()) {
+                        runCatching { client.close() }
+                        continue
                     }
-                    out.flush()
-                    val responseInput = BufferedInputStream(upstream.getInputStream())
-                    val responseHeader = readHeader(responseInput)
-                    if (responseHeader != null) {
-                        val responseLines = String(responseHeader, Charsets.ISO_8859_1).split("\r\n")
-                        val status = responseLines.firstOrNull().orEmpty()
-                        val contentType = headerValue(responseLines, "Content-Type").orEmpty()
-                        val contentLength = headerValue(responseLines, "Content-Length").orEmpty()
-                        ProxyCaptureStore.add(this, "HTTP_META", "$status · content-type=$contentType · content-length=$contentLength")
-                        incoming.getOutputStream().write(responseHeader)
-                        responseInput.copyTo(incoming.getOutputStream())
+                    pool.execute {
+                        try {
+                            handle(client)
+                        } catch (_: Exception) {
+                        } finally {
+                            slots.release()
+                        }
                     }
                 }
-            } catch (e: Exception) {
-                ProxyCaptureStore.add(this, "ERROR", "No se pudo reenviar $method: ${e.message}")
+            } catch (_: IOException) {
+            } finally {
+                runCatching { server?.close() }
             }
-        }
-    }
-
-    private fun tunnelConnect(client: Socket, authority: String) {
-        val parts = authority.substringAfterLast("@").split(":", limit = 2)
-        val host = parts[0]
-        val port = parts.getOrNull(1)?.toIntOrNull() ?: 443
-        try {
-            ProxyCaptureStore.add(this, "HTTPS", "CONNECT $host:$port · contenido cifrado; ruta completa no visible")
-            Socket().use { upstream ->
-                upstream.connect(InetSocketAddress(host, port), 10000)
-                upstream.soTimeout = 20000
-                client.getOutputStream().write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(Charsets.US_ASCII))
-                client.getOutputStream().flush()
-                val a = Thread({ try { client.getInputStream().copyTo(upstream.getOutputStream()) } catch (_: Exception) {} }, "Xuper-Tunnel-Up")
-                val b = Thread({ try { upstream.getInputStream().copyTo(client.getOutputStream()) } catch (_: Exception) {} }, "Xuper-Tunnel-Down")
-                a.start(); b.start()
-                a.join(); b.join()
-            }
-        } catch (e: Exception) {
-            ProxyCaptureStore.add(this, "ERROR", "No se pudo abrir túnel HTTPS para $host:$port: ${e.message}")
-        }
-    }
-
-    private fun readHeader(input: BufferedInputStream): ByteArray? {
-        val bytes = java.io.ByteArrayOutputStream()
-        var matched = 0
-        while (bytes.size() < 65536) {
-            val value = input.read()
-            if (value < 0) return null
-            bytes.write(value)
-            matched = when {
-                matched == 0 && value == 13 -> 1
-                matched == 1 && value == 10 -> 2
-                matched == 2 && value == 13 -> 3
-                matched == 3 && value == 10 -> 4
-                value == 13 -> 1
-                else -> 0
-            }
-            if (matched == 4) return bytes.toByteArray()
-        }
-        return null
-    }
-
-    private fun headerValue(lines: List<String>, name: String): String? =
-        lines.firstOrNull { it.startsWith("$name:", true) }?.substringAfter(":")?.trim()
-
-    private fun copyExactly(input: java.io.InputStream, output: java.io.OutputStream, length: Long) {
-        var remaining = length
-        val buffer = ByteArray(8192)
-        while (remaining > 0) {
-            val count = input.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
-            if (count < 0) break
-            output.write(buffer, 0, count)
-            remaining -= count
-        }
-    }
-
-    private fun copyChunked(input: BufferedInputStream, output: java.io.OutputStream) {
-        while (true) {
-            val sizeLine = readAsciiLine(input) ?: return
-            output.write((sizeLine + "\r\n").toByteArray(Charsets.ISO_8859_1))
-            val size = sizeLine.substringBefore(";").trim().toLongOrNull(16) ?: return
-            if (size == 0L) {
-                while (true) {
-                    val trailer = readAsciiLine(input) ?: return
-                    output.write((trailer + "\r\n").toByteArray(Charsets.ISO_8859_1))
-                    if (trailer.isEmpty()) return
-                }
-            }
-            copyExactly(input, output, size)
-            val cr = input.read()
-            val lf = input.read()
-            if (cr >= 0) output.write(cr)
-            if (lf >= 0) output.write(lf)
-        }
-    }
-
-    private fun readAsciiLine(input: BufferedInputStream): String? {
-        val line = java.io.ByteArrayOutputStream()
-        var previous = -1
-        while (line.size() < 8192) {
-            val value = input.read()
-            if (value < 0) return if (line.size() == 0) null else String(line.toByteArray(), Charsets.ISO_8859_1)
-            if (previous == 13 && value == 10) {
-                val bytes = line.toByteArray()
-                return String(if (bytes.isNotEmpty()) bytes.copyOf(bytes.size - 1) else bytes, Charsets.ISO_8859_1)
-            }
-            line.write(value)
-            previous = value
-        }
-        return null
-    }
-
-    private fun notification(): Notification {
-        val channel = "xuper_http_proxy"
-        if (Build.VERSION.SDK_INT >= 26) {
-            getSystemService(NotificationManager::class.java).createNotificationChannel(
-                NotificationChannel(channel, "Proxy HTTP local", NotificationManager.IMPORTANCE_LOW)
-            )
-        }
-        return NotificationCompat.Builder(this, channel)
-            .setSmallIcon(android.R.drawable.stat_sys_download_done)
-            .setContentTitle("Xuper Inspector")
-            .setContentText("Capturando · ${ProxyCaptureStore.countHttp(this)} URLs completas")
-            .setOngoing(true)
-            .build()
+        }.apply { start() }
+        log("INFO", "Proxy MITM escuchando en 127.0.0.1:$PORT")
     }
 
     private fun stopProxy() {
-        running.set(false)
-        try { listener?.close() } catch (_: Exception) {}
-        listener = null
+        running = false
+        runCatching { server?.close() }
+        server = null
+        thread?.interrupt()
+        thread = null
         ProxyCaptureStore.setActive(this, false)
-        ProxyCaptureStore.add(this, "INFO", "Proxy HTTP detenido")
+        ProxyCaptureStore.append(this, "INFO", "Proxy detenido")
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
-    override fun onDestroy() {
-        running.set(false)
-        try { listener?.close() } catch (_: Exception) {}
-        ProxyCaptureStore.setActive(this, false)
-        super.onDestroy()
+    private fun handle(client: Socket) {
+        client.soTimeout = 20_000
+        var upstream: Socket? = null
+        try {
+            val clientIn = BufferedInputStream(client.getInputStream())
+            val requestLine = readLine(clientIn) ?: return
+            val parts = requestLine.split(' ')
+            if (parts.size < 3) return
+            val method = parts[0]
+            val target = parts[1]
+
+            if (method.equals("CONNECT", true)) {
+                val host = target.substringBefore(':')
+                val port = target.substringAfter(':', "443").toIntOrNull() ?: 443
+                log("CONNECT", "$host:$port")
+                upstream = connect(host, port)
+                if (upstream == null) {
+                    client.getOutputStream().apply {
+                        write("HTTP/1.1 502 Bad Gateway\r\n\r\n".toByteArray())
+                        flush()
+                    }
+                    return
+                }
+                val clientOut = BufferedOutputStream(client.getOutputStream())
+                clientOut.write("HTTP/1.1 200 Connection established\r\n\r\n".toByteArray())
+                clientOut.flush()
+                val prefix = peekClientHello(clientIn) ?: ByteArray(0)
+                val sni = parseSni(prefix)
+                if (sni != null && port == 443) {
+                    decrypt(client, clientIn, prefix, upstream, sni, clientOut)
+                } else {
+                    tunnel(clientIn, prefix, upstream, clientOut)
+                }
+            } else {
+                plainHttp(client, clientIn, method, target, requestLine)
+            }
+        } finally {
+            runCatching { client.close() }
+            runCatching { upstream?.close() }
+        }
     }
 
-    companion object {
-        const val ACTION_START = "com.xuper.inspector.START_HTTP_PROXY"
-        const val ACTION_STOP = "com.xuper.inspector.STOP_HTTP_PROXY"
-        const val PORT = 8888
-        private const val NOTIFICATION_ID = 772
+    private fun decrypt(
+        client: Socket,
+        clientIn: InputStream,
+        prefix: ByteArray,
+        upstream: Socket,
+        sni: String,
+        clientOut: OutputStream
+    ) {
+        val serverTls = try {
+            val wrapper = PrefixedSocket(client, clientIn, prefix)
+            (CaStore.leafFactory(this, sni).createSocket(wrapper, sni, 443, true) as SSLSocket).apply {
+                useClientMode = false
+                startHandshake()
+            }
+        } catch (e: Exception) {
+            log("PINNING", "$sni rechazó el certificado de Xuper (${e.javaClass.simpleName}). Passthrough.")
+            tunnel(clientIn, prefix, upstream, clientOut)
+            return
+        }
+        log("INFO", "TLS descifrado con $sni")
+        val tlsIn = BufferedInputStream(serverTls.getInputStream())
+        val tlsOut = serverTls.getOutputStream()
+        val upstreamTls = (trustAll.createSocket(upstream, sni, 443, true) as SSLSocket).apply {
+            startHandshake()
+        }
+        val upIn = BufferedInputStream(upstreamTls.getInputStream())
+        val upOut = upstreamTls.getOutputStream()
+
+        while (true) {
+            val requestLine = readLine(tlsIn) ?: break
+            if (requestLine.isBlank()) continue
+            val parts = requestLine.split(' ')
+            if (parts.size < 3) break
+            val path = parts[1]
+            val headers = mutableListOf<String>()
+            var contentLength = 0
+            while (true) {
+                val header = readLine(tlsIn) ?: break
+                if (header.isEmpty()) break
+                headers += header
+                if (header.startsWith("Content-Length:", true)) {
+                    contentLength = header.substringAfter(':').trim().toIntOrNull() ?: 0
+                }
+            }
+            val url = if (path.startsWith("http", true)) path else "https://$sni$path"
+            logUrl(parts[0], url, sni)
+
+            upOut.write((requestLine + "\r\n").toByteArray())
+            headers.forEach { upOut.write((it + "\r\n").toByteArray()) }
+            upOut.write("\r\n".toByteArray())
+            if (contentLength > 0) {
+                val body = ByteArray(contentLength)
+                readFully(tlsIn, body)
+                upOut.write(body)
+            }
+            upOut.flush()
+
+            val statusLine = readLine(upIn) ?: break
+            val status = statusLine.split(' ').getOrNull(1)?.toIntOrNull() ?: 0
+            val responseHeaders = mutableListOf<String>()
+            var length = -1L
+            var chunked = false
+            var contentType = ""
+            var encoding = ""
+            var close = false
+            while (true) {
+                val header = readLine(upIn) ?: break
+                if (header.isEmpty()) break
+                responseHeaders += header
+                val lower = header.lowercase()
+                if (lower.startsWith("content-length:")) {
+                    length = header.substringAfter(':').trim().toLongOrNull() ?: -1L
+                }
+                if (lower.startsWith("content-type:")) contentType = header.substringAfter(':').trim()
+                if (lower.startsWith("content-encoding:")) encoding = header.substringAfter(':').trim()
+                if (lower.startsWith("transfer-encoding:") && lower.contains("chunked")) chunked = true
+                if (lower.startsWith("connection:") && lower.contains("close")) close = true
+            }
+            log("HTTP_META", "$status · $contentType · ${if (length >= 0) "$length bytes" else "sin longitud"}")
+
+            tlsOut.write((statusLine + "\r\n").toByteArray())
+            responseHeaders.forEach { tlsOut.write((it + "\r\n").toByteArray()) }
+            tlsOut.write("\r\n".toByteArray())
+            tlsOut.flush()
+
+            val capture = wantsBody(contentType, path)
+            val sink = if (capture) ByteArrayOutputStream() else null
+            val buffer = ByteArray(8192)
+            if (chunked) {
+                while (true) {
+                    val sizeLine = readLine(upIn) ?: break
+                    val size = sizeLine.substringBefore(';').trim().toIntOrNull(16) ?: break
+                    if (size == 0) {
+                        readLine(upIn)
+                        break
+                    }
+                    var left = size
+                    while (left > 0) {
+                        val read = upIn.read(buffer, 0, minOf(buffer.size, left))
+                        if (read < 0) break
+                        tlsOut.write(buffer, 0, read)
+                        if (sink != null && sink.size() < MAX_BODY) sink.write(buffer, 0, read)
+                        left -= read
+                    }
+                    tlsOut.write("\r\n".toByteArray())
+                    readLine(upIn)
+                }
+            } else if (length >= 0) {
+                var left = length
+                while (left > 0) {
+                    val read = upIn.read(buffer, 0, minOf(buffer.size.toLong(), left).toInt())
+                    if (read < 0) break
+                    tlsOut.write(buffer, 0, read)
+                    if (sink != null && sink.size() < MAX_BODY) sink.write(buffer, 0, read)
+                    left -= read
+                }
+            } else {
+                while (true) {
+                    val read = upIn.read(buffer)
+                    if (read < 0) break
+                    tlsOut.write(buffer, 0, read)
+                    if (sink != null && sink.size() < MAX_BODY) sink.write(buffer, 0, read)
+                }
+            }
+            tlsOut.flush()
+            emitBody(sink, encoding)
+            if (close) break
+        }
+        runCatching { upstreamTls.close() }
     }
-}
 
-object ProxyCaptureStore {
-    private const val LOG = "proxy-capture.jsonl"
-    private const val PREFS = "proxy_capture_state"
-    private const val KEY_ACTIVE = "active"
-
-    fun setActive(context: android.content.Context, value: Boolean) {
-        context.getSharedPreferences(PREFS, android.content.Context.MODE_PRIVATE).edit().putBoolean(KEY_ACTIVE, value).apply()
+    private fun plainHttp(
+        client: Socket,
+        clientIn: BufferedInputStream,
+        method: String,
+        target: String,
+        requestLine: String
+    ) {
+        val url = if (target.startsWith("http", true)) target else "http://$target"
+        val host = target.substringAfter("://", target).substringBefore('/').substringBefore(':')
+        val port = target.substringAfter("://", target).substringBefore('/').substringAfter(':', "80")
+            .toIntOrNull() ?: 80
+        logUrl(method, url, host)
+        val upstream = connect(host, port) ?: run {
+            client.getOutputStream().apply {
+                write("HTTP/1.1 502 Bad Gateway\r\n\r\n".toByteArray())
+                flush()
+            }
+            return
+        }
+        try {
+            val headers = mutableListOf<String>()
+            while (true) {
+                val header = readLine(clientIn) ?: break
+                if (header.isEmpty()) break
+                headers += header
+            }
+            val out = upstream.getOutputStream()
+            out.write((requestLine + "\r\n").toByteArray())
+            headers.forEach { out.write((it + "\r\n").toByteArray()) }
+            out.write("\r\n".toByteArray())
+            out.flush()
+            tunnel(clientIn, ByteArray(0), upstream, client.getOutputStream())
+        } finally {
+            runCatching { upstream.close() }
+        }
     }
-    fun isActive(context: android.content.Context): Boolean =
-        context.getSharedPreferences(PREFS, android.content.Context.MODE_PRIVATE).getBoolean(KEY_ACTIVE, false)
 
-    @Synchronized fun add(context: android.content.Context, type: String, detail: String) {
-        val line = org.json.JSONObject().put("time", System.currentTimeMillis())
-            .put("type", type).put("detail", detail).toString() + "\n"
-        try { FileOutputStream(File(context.filesDir, LOG), true).bufferedWriter().use { it.write(line) } } catch (_: Exception) {}
+    private fun tunnel(
+        clientIn: InputStream,
+        prefix: ByteArray,
+        upstream: Socket,
+        clientOut: OutputStream
+    ) {
+        val upOut = upstream.getOutputStream()
+        if (prefix.isNotEmpty()) {
+            upOut.write(prefix)
+            upOut.flush()
+        }
+        val pump = Thread {
+            runCatching { copy(upstream.getInputStream(), clientOut) }
+        }.apply { isDaemon = true; start() }
+        runCatching { copy(clientIn, upOut) }
+        runCatching { pump.join(2000) }
     }
-    fun read(context: android.content.Context): String =
-        try { File(context.filesDir, LOG).takeIf { it.exists() }?.readText().orEmpty() } catch (_: Exception) { "" }
 
-    fun countHttp(context: android.content.Context): Int =
-        read(context).lineSequence().count { it.contains("\"type\":\"HTTP\"") }
-    @Synchronized fun clear(context: android.content.Context) { File(context.filesDir, LOG).delete() }
+    private fun copy(input: InputStream, output: OutputStream) {
+        val buffer = ByteArray(8192)
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            output.write(buffer, 0, read)
+            output.flush()
+        }
+    }
+
+    private fun connect(host: String, port: Int): Socket? = try {
+        Socket().apply {
+            connect(InetSocketAddress(host, port), 10_000)
+            soTimeout = 20_000
+        }
+    } catch (_: Exception) {
+        log("ERROR", "No se pudo conectar a $host:$port")
+        null
+    }
+
+    private fun logUrl(method: String, url: String, host: String) {
+        val path = url.substringAfter("://", "").substringAfter('/', "")
+        if (segmentRegex.containsMatchIn(path)) {
+            val count = segments.merge(host, 1, Int::plus) ?: 1
+            if (count % 25 == 1) log("HTTP", "$method $url")
+            return
+        }
+        log("HTTP", "$method $url")
+    }
+
+    private fun log(type: String, detail: String) {
+        ProxyCaptureStore.append(this, type, detail)
+        if (type == "HTTP") {
+            val count = captured.incrementAndGet()
+            if (count % 5 == 0) runCatching {
+                getSystemService(NotificationManager::class.java).notify(NOTIF_ID, buildNotification(count))
+            }
+        }
+    }
+
+    private fun wantsBody(contentType: String, path: String): Boolean {
+        val lower = contentType.lowercase()
+        return lower.contains("mpegurl") || lower.contains("text/") || lower.contains("json") ||
+            path.contains(".m3u", true)
+    }
+
+    private fun emitBody(sink: ByteArrayOutputStream?, encoding: String) {
+        val bytes = sink?.toByteArray() ?: return
+        if (bytes.isEmpty()) return
+        val text = try {
+            val raw = if (encoding.contains("gzip", true)) {
+                GZIPInputStream(bytes.inputStream()).use { it.readBytes() }
+            } else bytes
+            String(raw, Charsets.UTF_8)
+        } catch (_: Exception) {
+            return
+        }
+        if (text.startsWith("#EXTM3U", true) || text.contains("#EXTINF", true)) {
+            log("M3U_BODY", text.take(200_000))
+        } else if (text.contains("\"stream_id\"") || text.contains("\"user_info\"")) {
+            log("XTREAM", text.take(200_000))
+        }
+    }
+
+    private fun readLine(input: InputStream): String? {
+        val builder = StringBuilder()
+        while (true) {
+            val value = input.read()
+            if (value < 0) return if (builder.isEmpty()) null else builder.toString()
+            if (value == '\n'.code) break
+            if (value != '\r'.code) builder.append(value.toChar())
+            if (builder.length > 8192) break
+        }
+        return builder.toString()
+    }
+
+    private fun readFully(input: InputStream, target: ByteArray) {
+        var offset = 0
+        while (offset < target.size) {
+            val read = input.read(target, offset, target.size - offset)
+            if (read < 0) break
+            offset += read
+        }
+    }
+
+    private fun peekClientHello(input: InputStream): ByteArray? {
+        val buffer = ByteArrayOutputStream()
+        val chunk = ByteArray(1024)
+        repeat(8) {
+            val read = input.read(chunk)
+            if (read <= 0) return if (buffer.size() > 0) buffer.toByteArray() else null
+            buffer.write(chunk, 0, read)
+            val bytes = buffer.toByteArray()
+            if (bytes.size >= 5) {
+                if (bytes[0] != 0x16.toByte()) return bytes
+                val needed = 5 + (((bytes[3].toInt() and 0xFF) shl 8) or (bytes[4].toInt() and 0xFF))
+                if (bytes.size >= needed) return bytes
+            }
+        }
+        return buffer.toByteArray()
+    }
+
+    private fun parseSni(hello: ByteArray): String? {
+        try {
+            if (hello.size < 43 || hello[0] != 0x16.toByte()) return null
+            var index = 43
+            index += 1 + (hello[index].toInt() and 0xFF)
+            index += 2 + (((hello[index].toInt() and 0xFF) shl 8) or (hello[index + 1].toInt() and 0xFF))
+            index += 1 + (hello[index].toInt() and 0xFF)
+            val extensionsLength =
+                ((hello[index].toInt() and 0xFF) shl 8) or (hello[index + 1].toInt() and 0xFF)
+            index += 2
+            val end = minOf(hello.size, index + extensionsLength)
+            while (index + 4 <= end) {
+                val type = ((hello[index].toInt() and 0xFF) shl 8) or (hello[index + 1].toInt() and 0xFF)
+                val length = ((hello[index + 2].toInt() and 0xFF) shl 8) or (hello[index + 3].toInt() and 0xFF)
+                index += 4
+                if (index + length > end) return null
+                if (type == 0x0000) {
+                    var cursor = index + 2
+                    val nameType = hello[cursor].toInt()
+                    val nameLength = ((hello[cursor + 1].toInt() and 0xFF) shl 8) or
+                        (hello[cursor + 2].toInt() and 0xFF)
+                    cursor += 3
+                    if (nameType != 0 || cursor + nameLength > hello.size) return null
+                    return String(hello, cursor, nameLength, Charsets.US_ASCII)
+                }
+                index += length
+            }
+        } catch (_: Exception) {
+        }
+        return null
+    }
+
+    private fun buildNotification(count: Int): Notification {
+        val open = PendingIntent.getActivity(
+            this, 0, packageManager.getLaunchIntentForPackage(packageName),
+            PendingIntent.FLAG_IMMUTABLE
+        )
+        return Notification.Builder(this, CHANNEL)
+            .setContentTitle("Xuper Inspector · proxy activo")
+            .setContentText("Capturando · $count URLs completas")
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setOngoing(true)
+            .setContentIntent(open)
+            .build()
+    }
+
+    private fun startForegroundCompat(notification: Notification) {
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(NOTIF_ID, notification, ServiceInfoHolder.TYPE)
+        } else {
+            startForeground(NOTIF_ID, notification)
+        }
+    }
+
+    private object ServiceInfoHolder {
+        const val TYPE = android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+    }
+
+    private class PrefixedInputStream(
+        private val prefix: ByteArray,
+        private val delegate: InputStream
+    ) : InputStream() {
+        private var position = 0
+        override fun read(): Int {
+            if (position < prefix.size) return prefix[position++].toInt() and 0xFF
+            return delegate.read()
+        }
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+            if (position < prefix.size) {
+                val count = minOf(length, prefix.size - position)
+                System.arraycopy(prefix, position, buffer, offset, count)
+                position += count
+                return count
+            }
+            return delegate.read(buffer, offset, length)
+        }
+        override fun available(): Int = (prefix.size - position) + delegate.available()
+    }
+
+    private class PrefixedSocket(
+        private val real: Socket,
+        stream: InputStream,
+        prefix: ByteArray
+    ) : Socket() {
+        private val prefixed = PrefixedInputStream(prefix, stream)
+        override fun getInputStream(): InputStream = prefixed
+        override fun getOutputStream(): OutputStream = real.getOutputStream()
+        override fun isConnected(): Boolean = real.isConnected
+        override fun isClosed(): Boolean = real.isClosed
+        override fun close() = real.close()
+        override fun setSoTimeout(timeout: Int) { real.soTimeout = timeout }
+        override fun getSoTimeout(): Int = real.soTimeout
+        override fun getInetAddress() = real.inetAddress
+        override fun getLocalAddress() = real.localAddress
+    }
 }
