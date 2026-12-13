@@ -14,6 +14,8 @@ import java.io.FileOutputStream
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URI
+import java.net.InetSocketAddress
+import java.util.concurrent.Semaphore
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -23,6 +25,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 class LocalHttpProxyService : Service() {
     private val running = AtomicBoolean(false)
+    private val connections = Semaphore(32)
     @Volatile private var listener: ServerSocket? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -47,7 +50,11 @@ class LocalHttpProxyService : Service() {
             ProxyCaptureStore.add(this, "INFO", "Proxy HTTP local activo en 127.0.0.1:$PORT. Configura el proxy Wi-Fi manual del teléfono.")
             while (running.get()) {
                 val client = server.accept()
-                Thread({ handle(client) }, "Xuper-Proxy-Client").start()
+                if (!connections.tryAcquire()) {
+                    try { client.close() } catch (_: Exception) {}
+                    continue
+                }
+                Thread({ try { handle(client) } finally { connections.release() } }, "Xuper-Proxy-Client").start()
             }
         } catch (e: Exception) {
             if (running.get()) ProxyCaptureStore.add(this, "ERROR", "Proxy detenido: ${e.message}")
@@ -80,7 +87,8 @@ class LocalHttpProxyService : Service() {
                     (uri.rawQuery?.let { "?$it" } ?: "")
                 val fullUrl = if (uri.scheme != null) uri.toASCIIString() else "http://$host$path"
                 ProxyCaptureStore.add(this, "HTTP", "$method $fullUrl")
-                Socket(host, port).use { upstream ->
+                Socket().use { upstream ->
+                    upstream.connect(InetSocketAddress(host, port), 10000)
                     upstream.soTimeout = 20000
                     val out = upstream.getOutputStream()
                     out.write("$method $path ${request.getOrElse(2) { "HTTP/1.1" }}\r\n".toByteArray(Charsets.ISO_8859_1))
@@ -97,7 +105,17 @@ class LocalHttpProxyService : Service() {
                         copyExactly(input, out, contentLength)
                     }
                     out.flush()
-                    upstream.getInputStream().copyTo(incoming.getOutputStream())
+                    val responseInput = BufferedInputStream(upstream.getInputStream())
+                    val responseHeader = readHeader(responseInput)
+                    if (responseHeader != null) {
+                        val responseLines = String(responseHeader, Charsets.ISO_8859_1).split("\r\n")
+                        val status = responseLines.firstOrNull().orEmpty()
+                        val contentType = headerValue(responseLines, "Content-Type").orEmpty()
+                        val contentLength = headerValue(responseLines, "Content-Length").orEmpty()
+                        ProxyCaptureStore.add(this, "HTTP_META", "$status · content-type=$contentType · content-length=$contentLength")
+                        incoming.getOutputStream().write(responseHeader)
+                        responseInput.copyTo(incoming.getOutputStream())
+                    }
                 }
             } catch (e: Exception) {
                 ProxyCaptureStore.add(this, "ERROR", "No se pudo reenviar $method: ${e.message}")
@@ -111,8 +129,9 @@ class LocalHttpProxyService : Service() {
         val port = parts.getOrNull(1)?.toIntOrNull() ?: 443
         try {
             ProxyCaptureStore.add(this, "HTTPS", "CONNECT $host:$port · contenido cifrado; ruta completa no visible")
-            Socket(host, port).use { upstream ->
-                upstream.soTimeout = 0
+            Socket().use { upstream ->
+                upstream.connect(InetSocketAddress(host, port), 10000)
+                upstream.soTimeout = 20000
                 client.getOutputStream().write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(Charsets.US_ASCII))
                 client.getOutputStream().flush()
                 val a = Thread({ try { client.getInputStream().copyTo(upstream.getOutputStream()) } catch (_: Exception) {} }, "Xuper-Tunnel-Up")
@@ -205,7 +224,7 @@ class LocalHttpProxyService : Service() {
         return NotificationCompat.Builder(this, channel)
             .setSmallIcon(android.R.drawable.stat_sys_download_done)
             .setContentTitle("Xuper Inspector")
-            .setContentText("Proxy HTTP local activo en el dispositivo")
+            .setContentText("Capturando · ${ProxyCaptureStore.countHttp(this)} URLs completas")
             .setOngoing(true)
             .build()
     }
@@ -253,5 +272,8 @@ object ProxyCaptureStore {
     }
     fun read(context: android.content.Context): String =
         try { File(context.filesDir, LOG).takeIf { it.exists() }?.readText().orEmpty() } catch (_: Exception) { "" }
+
+    fun countHttp(context: android.content.Context): Int =
+        read(context).lineSequence().count { it.contains("\"type\":\"HTTP\"") }
     @Synchronized fun clear(context: android.content.Context) { File(context.filesDir, LOG).delete() }
 }

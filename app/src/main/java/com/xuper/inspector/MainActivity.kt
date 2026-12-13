@@ -94,8 +94,19 @@ fun XuperInspectorApp(saved: Pair<String, Playlist>? = null, incomingIntent: Int
     var captureActive by remember { mutableStateOf(CaptureStore.isActive(context)) }
     var proxyActive by remember { mutableStateOf(ProxyCaptureStore.isActive(context)) }
     var proxyLines by remember { mutableStateOf(ProxyCaptureStore.read(context).lines().filter { it.isNotBlank() }.takeLast(100)) }
+    var rootAvailable by remember { mutableStateOf(false) }
+    var caFingerprint by remember { mutableStateOf("Calculando…") }
 
     val saveDispatcher = remember { Dispatchers.IO.limitedParallelism(1) }
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) {
+            caFingerprint = runCatching { CaStore.fingerprint(context) }.getOrDefault("No disponible")
+            rootAvailable = runCatching {
+                val process = ProcessBuilder("su", "-c", "id").redirectErrorStream(true).start()
+                process.waitFor() == 0
+            }.getOrDefault(false)
+        }
+    }
     LaunchedEffect(Unit) {
         if (saved == null) {
             val restored = withContext(Dispatchers.IO) { ChannelStore.load(context) }
@@ -522,7 +533,29 @@ fun XuperInspectorApp(saved: Pair<String, Playlist>? = null, incomingIntent: Int
                             Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
                                 Text("INSPECCIÓN HTTP POR PROXY LOCAL", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
                                 Text("Modo experimental para aplicaciones que respetan el proxy Wi-Fi de Android. En HTTP sin cifrar puede registrar la URL completa y el método. En HTTPS solo se ve CONNECT (servidor y puerto); la ruta y el respuesta siguen cifradas.", fontSize = 12.sp, color = Color.LightGray)
-                                Text("Pasos: inicia el proxy; ve a Ajustes > Wi-Fi > tu red > Proxy > Manual; coloca servidor 127.0.0.1 y puerto 8888; vuelve a Next y reproduce un canal.", fontSize = 12.sp, color = Color(0xFFFFC978))
+                                Text("Pasos: inicia el proxy; ve a Ajustes > Wi-Fi > tu red > Proxy > Manual; coloca servidor 127.0.0.1 y puerto 8888; vuelve a la aplicación que tengas autorización para inspeccionar.", fontSize = 12.sp, color = Color(0xFFFFC978))
+                                Divider(color = Color.DarkGray)
+                                Text("CERTIFICADO PARA HTTPS", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
+                                Text("Para leer rutas HTTPS en aplicaciones propias de prueba, estas deben confiar expresamente en la CA instalada. La instalación no garantiza compatibilidad con aplicaciones de terceros.", fontSize = 12.sp, color = Color.LightGray)
+                                Text("Fingerprint SHA-256: $caFingerprint", fontSize = 10.sp, fontFamily = FontFamily.Monospace, color = Color.LightGray, modifier = Modifier.clickable { copy(caFingerprint) })
+                                Button(onClick = {
+                                    try {
+                                        context.startActivity(CaStore.installIntent(context))
+                                        status = "Android abrió la instalación de Xuper Inspector CA. Sigue las instrucciones del sistema."
+                                    } catch (e: Exception) {
+                                        status = "No se pudo abrir la instalación del certificado: ${e.message}"
+                                    }
+                                }, modifier = Modifier.fillMaxWidth()) { Text("INSTALAR CERTIFICADO") }
+                                if (rootAvailable) {
+                                    OutlinedButton(onClick = {
+                                        scope.launch {
+                                            status = "Instalando certificado en el almacén del sistema…"
+                                            val installed = withContext(Dispatchers.IO) { CaStore.installToSystem(context) }
+                                            status = if (installed) "Certificado instalado en el sistema. Puede ser necesario reiniciar." else "No se pudo instalar el certificado del sistema."
+                                        }
+                                    }, modifier = Modifier.fillMaxWidth()) { Text("INSTALAR EN EL SISTEMA (root)") }
+                                }
+                                Text("Android puede solicitar PIN o huella. El certificado aparecerá como “Xuper Inspector CA” en Certificados de usuario. Si la aplicación destino no confía en certificados de usuario, la conexión puede fallar; el proxy actual mantiene HTTPS en modo passthrough.", fontSize = 11.sp, color = Color(0xFFFFC978))
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Button(onClick = {
                                         context.startForegroundService(Intent(context, LocalHttpProxyService::class.java).setAction(LocalHttpProxyService.ACTION_START))
