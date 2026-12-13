@@ -151,7 +151,10 @@ object CaStore {
             val contextSsl = SSLContext.getInstance("TLS").apply {
                 init(kmf.keyManagers, null, SecureRandom())
             }
-            contextSsl.socketFactory.also { leaves[host] = it }
+            return synchronized(lock) {
+                leaves[host]?.let { return@synchronized it }
+                contextSsl.socketFactory.also { leaves[host] = it }
+            }
         }
     }
 
