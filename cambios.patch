@@ -1,0 +1,653 @@
+diff --git a/.github/workflows/android.yml b/.github/workflows/android.yml
+index 7af1906..a82a04f 100644
+--- a/.github/workflows/android.yml
++++ b/.github/workflows/android.yml
+@@ -32,8 +32,10 @@ jobs:
+         uses: gradle/actions/setup-gradle@v4
+         with:
+           gradle-version: '8.9'
++      - name: Tests unitarios
++        run: gradle --no-daemon test
+       - name: Compilar APK
+-        run: gradle --no-daemon testDebugUnitTest assembleDebug
++        run: gradle --no-daemon assembleDebug
+       - name: Publicar APK
+         uses: actions/upload-artifact@v4
+         with:
+diff --git a/app/src/main/java/com/xuper/inspector/ChannelStore.kt b/app/src/main/java/com/xuper/inspector/ChannelStore.kt
+new file mode 100644
+index 0000000..f7d07ca
+--- /dev/null
++++ b/app/src/main/java/com/xuper/inspector/ChannelStore.kt
+@@ -0,0 +1,55 @@
++package com.xuper.inspector
++
++import android.content.Context
++import android.util.AtomicFile
++import org.json.JSONArray
++import org.json.JSONObject
++import java.io.File
++
++/** Persiste la lista actual en filesDir/canales.json (almacenamiento privado). */
++object ChannelStore {
++    private fun file(context: Context) = AtomicFile(File(context.filesDir, "canales.json"))
++
++    @Synchronized
++    fun save(context: Context, sourceName: String, playlist: Playlist) {
++        val rows = JSONArray()
++        playlist.channels.forEach { c ->
++            rows.put(JSONObject()
++                .put("name", c.name).put("url", c.url).put("group", c.group).put("logo", c.logo)
++                .put("favorite", c.favorite).put("tvgId", c.tvgId).put("extinf", c.extinf)
++                .put("attributes", JSONArray(c.attributes.map { JSONArray(listOf(it.key, it.value)) }))
++                .put("options", JSONArray(c.options)))
++        }
++        val bytes = JSONObject().put("sourceName", sourceName).put("header", playlist.header)
++            .put("channels", rows).toString().toByteArray(Charsets.UTF_8)
++        val target = file(context)
++        val stream = target.startWrite()
++        try {
++            stream.write(bytes)
++            target.finishWrite(stream)
++        } catch (e: Exception) {
++            target.failWrite(stream)
++            throw e
++        }
++    }
++
++    fun load(context: Context): Pair<String, Playlist>? = runCatching {
++        val root = JSONObject(String(file(context).readFully(), Charsets.UTF_8))
++        val rows = root.getJSONArray("channels")
++        val channels = List(rows.length()) { i ->
++            val o = rows.getJSONObject(i)
++            val attrs = o.getJSONArray("attributes")
++            val options = o.getJSONArray("options")
++            Channel(
++                name = o.getString("name"), url = o.getString("url"), group = o.getString("group"),
++                logo = o.getString("logo"), favorite = o.getBoolean("favorite"), tvgId = o.getString("tvgId"),
++                attributes = (0 until attrs.length()).associate {
++                    attrs.getJSONArray(it).getString(0) to attrs.getJSONArray(it).getString(1)
++                },
++                options = List(options.length()) { options.getString(it) },
++                extinf = o.getString("extinf")
++            )
++        }
++        root.getString("sourceName") to Playlist(root.getString("header"), channels)
++    }.getOrNull()
++}
+diff --git a/app/src/main/java/com/xuper/inspector/M3uParser.kt b/app/src/main/java/com/xuper/inspector/M3uParser.kt
+index efce3b1..a8b689c 100644
+--- a/app/src/main/java/com/xuper/inspector/M3uParser.kt
++++ b/app/src/main/java/com/xuper/inspector/M3uParser.kt
+@@ -1,13 +1,17 @@
+ package com.xuper.inspector
+ 
+-import org.json.JSONArray
+-import org.json.JSONObject
++data class Playlist(val header: String = "#EXTM3U", val channels: List<Channel> = emptyList())
+ 
+ /** Parses user-supplied or otherwise authorized Extended M3U text. */
+ object M3uParser {
+     private val attributeRegex = Regex("""([A-Za-z0-9_-]+)\s*=\s*("(?:[^"]*)"|'(?:[^']*)'|[^\s,]+)""")
+ 
+-    fun parse(input: String): List<Channel> {
++    fun parse(input: String, allowRelative: Boolean = false): List<Channel> =
++        parsePlaylist(input, allowRelative).channels
++
++    fun parsePlaylist(input: String, allowRelative: Boolean = false): Playlist {
++        var listHeader = "#EXTM3U"
++        var pendingExtinf = ""
+         val result = mutableListOf<Channel>()
+         var pendingName = ""
+         var pendingGroup = ""
+@@ -20,21 +24,26 @@ object M3uParser {
+             val line = raw.trim()
+             when {
+                 line.isEmpty() -> Unit
++                line.startsWith("#EXTM3U", ignoreCase = true) -> listHeader = line
+                 line.startsWith("#EXTINF", ignoreCase = true) -> {
++                    pendingExtinf = line
+                     val comma = findDisplayNameSeparator(line)
+                     val header = if (comma >= 0) line.substring(0, comma) else line
+-                    pendingName = if (comma >= 0) line.substring(comma + 1).trim() else ""
++                    pendingName = if (comma >= 0) decodeEntities(line.substring(comma + 1).trim()) else ""
+                     pendingAttributes = parseAttributes(header)
+                     pendingGroup = pendingAttributes["group-title"].orEmpty()
+                     pendingLogo = pendingAttributes["tvg-logo"].orEmpty()
+                     pendingTvgId = pendingAttributes["tvg-id"].orEmpty()
+                 }
+-                line.startsWith("#EXTGRP:", ignoreCase = true) -> pendingGroup = line.substringAfter(':').trim()
++                line.startsWith("#EXTGRP:", ignoreCase = true) -> {
++                    pendingGroup = line.substringAfter(':').trim()
++                    pendingOptions.add(line)
++                }
+                 line.startsWith("#EXTVLCOPT:", ignoreCase = true) ||
+                     line.startsWith("#KODIPROP:", ignoreCase = true) ||
+                     line.startsWith("#EXTHTTP:", ignoreCase = true) -> pendingOptions.add(line)
+-                line.startsWith("#") -> Unit
+-                isStreamUrl(line) -> {
++                line.startsWith("#") -> if (pendingExtinf.isNotEmpty()) pendingOptions.add(line)
++                isStreamUrl(line, allowRelative) -> {
+                     val fallbackName = line.substringAfterLast('/').substringBefore('?').ifBlank { "Canal sin nombre" }
+                     result += Channel(
+                         name = pendingName.ifBlank { fallbackName },
+@@ -43,9 +52,11 @@ object M3uParser {
+                         logo = pendingLogo,
+                         tvgId = pendingTvgId,
+                         attributes = pendingAttributes.toMap(),
+-                        options = pendingOptions.toList()
++                        options = pendingOptions.toList(),
++                        extinf = pendingExtinf
+                     )
+                     pendingName = ""
++                    pendingExtinf = ""
+                     pendingGroup = ""
+                     pendingLogo = ""
+                     pendingTvgId = ""
+@@ -54,20 +65,25 @@ object M3uParser {
+                 }
+             }
+         }
+-        return result
++        return Playlist(listHeader, result)
+     }
+ 
+-    fun toM3u(channels: List<Channel>): String = buildString {
+-        appendLine("#EXTM3U")
++    fun toM3u(channels: List<Channel>, header: String = "#EXTM3U"): String = buildString {
++        appendLine(header)
+         channels.forEach { channel ->
+-            val attrs = linkedMapOf<String, String>()
+-            attrs.putAll(channel.attributes)
+-            if (channel.tvgId.isNotBlank()) attrs["tvg-id"] = channel.tvgId
+-            if (channel.logo.isNotBlank()) attrs["tvg-logo"] = channel.logo
+-            if (channel.group.isNotBlank()) attrs["group-title"] = channel.group
+-            append("#EXTINF:-1")
+-            attrs.forEach { (key, value) -> append(" $key=\"\${escapeAttribute(value)}\"") }
+-            appendLine(",\${channel.name}")
++            if (channel.extinf.isNotEmpty()) {
++                // Línea original: conserva duración, orden y comillas de los atributos.
++                appendLine(channel.extinf)
++            } else {
++                val attrs = linkedMapOf<String, String>()
++                attrs.putAll(channel.attributes)
++                if (channel.tvgId.isNotBlank()) attrs["tvg-id"] = channel.tvgId
++                if (channel.logo.isNotBlank()) attrs["tvg-logo"] = channel.logo
++                if (channel.group.isNotBlank()) attrs["group-title"] = channel.group
++                append("#EXTINF:-1")
++                attrs.forEach { (key, value) -> append(" $key=\"${escapeAttribute(value)}\"") }
++                appendLine(",${channel.name}")
++            }
+             channel.options.forEach(::appendLine)
+             appendLine(channel.url)
+         }
+@@ -137,10 +153,19 @@ object M3uParser {
+         return -1
+     }
+ 
+-    private fun isStreamUrl(line: String): Boolean =
+-        line.startsWith("http://", true) || line.startsWith("https://", true) ||
+-            line.startsWith("rtmp://", true) || line.startsWith("rtsp://", true) ||
+-            line.startsWith("udp://", true)
++    private val schemes = listOf("http://", "https://", "rtmp://", "rtsp://", "udp://",
++        "mms://", "rtp://", "ftp://", "file://", "//")
++
++    private fun isStreamUrl(line: String, allowRelative: Boolean): Boolean =
++        schemes.any { line.startsWith(it, ignoreCase = true) } ||
++            (allowRelative && !line.contains("://") && !line.startsWith("<"))
++
++    // Una sola pasada: "&amp;quot;" queda como "&quot;".
++    private val entityRegex = Regex("&(amp|quot|#39);")
++
++    private fun decodeEntities(value: String): String = entityRegex.replace(value) {
++        when (it.groupValues[1]) { "amp" -> "&"; "quot" -> "\""; else -> "'" }
++    }
+ 
+     private fun escapeAttribute(value: String): String = value.replace("\"", "'")
+ }
+diff --git a/app/src/main/java/com/xuper/inspector/M3uRemoteReader.kt b/app/src/main/java/com/xuper/inspector/M3uRemoteReader.kt
+index 9b1e021..851269f 100644
+--- a/app/src/main/java/com/xuper/inspector/M3uRemoteReader.kt
++++ b/app/src/main/java/com/xuper/inspector/M3uRemoteReader.kt
+@@ -1,56 +1,110 @@
+ package com.xuper.inspector
+ 
++import java.io.ByteArrayOutputStream
++import java.io.InputStream
++import java.net.CookieManager
++import java.net.CookiePolicy
+ import java.net.HttpURLConnection
+ import java.net.URL
++import java.nio.ByteBuffer
++import java.nio.charset.CharacterCodingException
++import java.nio.charset.Charset
++import java.nio.charset.CodingErrorAction
++import java.util.zip.GZIPInputStream
+ 
+-/**
+- * Reads an authorized HTTPS endpoint whose HTTP response body is an Extended M3U playlist.
+- * PHP URLs are supported when the server executes the script and returns M3U text.
+- */
++/** Reads an authorized HTTP or HTTPS endpoint whose response body is an Extended M3U playlist. */
+ object M3uRemoteReader {
+-    fun read(address: String): List<Channel> {
+-        val trimmed = address.trim()
+-        require(trimmed.startsWith("https://", ignoreCase = true)) {
+-            "Usa una dirección HTTPS. No se aceptan enlaces HTTP sin cifrar."
+-        }
+-        val connection = (URL(trimmed).openConnection() as HttpURLConnection).apply {
+-            requestMethod = "GET"
+-            connectTimeout = 12000
+-            readTimeout = 15000
+-            instanceFollowRedirects = true
+-            setRequestProperty("Accept", "application/vnd.apple.mpegurl, audio/x-mpegurl, text/plain, */*")
+-            setRequestProperty("User-Agent", "XuperInspector/1.1")
++    private const val MAX_BYTES = 5 * 1024 * 1024
++    private const val MAX_REDIRECTS = 5
++    private const val USER_AGENT = "XuperInspector/1.4"
++    private val allowedSchemes = setOf("http", "https")
++    private val redirectCodes = setOf(301, 302, 303, 307, 308)
++
++    fun read(address: String): Playlist {
++        var url = address.trim().let {
++            requireScheme(it.substringBefore("://", ""))
++            URL(it)
+         }
+-        try {
+-            connection.connect()
+-            require(connection.url.protocol.equals("https", true)) {
+-                "El servidor redirigió a una conexión no segura."
++        val cookies = CookieManager(null, CookiePolicy.ACCEPT_ORIGINAL_SERVER)
++        var redirects = 0
++        while (true) {
++            val connection = (url.openConnection() as HttpURLConnection).apply {
++                requestMethod = "GET"
++                connectTimeout = 12000
++                readTimeout = 20000
++                instanceFollowRedirects = false
++                setRequestProperty("Accept", "application/vnd.apple.mpegurl, audio/x-mpegurl, text/plain, */*")
++                setRequestProperty("Accept-Encoding", "gzip")
++                setRequestProperty("User-Agent", USER_AGENT)
++                cookies.get(url.toURI(), emptyMap())["Cookie"]?.takeIf { it.isNotEmpty() }
++                    ?.let { setRequestProperty("Cookie", it.joinToString("; ")) }
+             }
+-            val code = connection.responseCode
+-            require(code in 200..299) { "El servidor respondió HTTP $code." }
+-            val body = connection.inputStream.use { input ->
+-                val output = java.io.ByteArrayOutputStream()
+-                val buffer = ByteArray(8192)
+-                var total = 0
+-                while (true) {
+-                    val count = input.read(buffer)
+-                    if (count < 0) break
+-                    total += count
+-                    require(total <= MAX_BYTES) { "La respuesta supera el límite de 5 MB." }
+-                    output.write(buffer, 0, count)
++            try {
++                val code = connection.responseCode
++                cookies.put(url.toURI(), connection.headerFields.filterKeys { it != null })
++                if (code in redirectCodes) {
++                    require(++redirects <= MAX_REDIRECTS) { "Demasiadas redirecciones (máximo 5)." }
++                    val location = requireNotNull(connection.getHeaderField("Location")) { "Redirección sin destino (HTTP $code)." }
++                    url = URL(url, location)
++                    requireScheme(url.protocol)
++                    continue
++                }
++                require(code in 200..299) { errorFor(code) }
++                val gzip = connection.contentEncoding?.contains("gzip", ignoreCase = true) == true
++                val bytes = connection.inputStream.use { raw ->
++                    readLimited(if (gzip) GZIPInputStream(raw) else raw)
+                 }
+-                output.toString(Charsets.UTF_8.name())
+-            }.removePrefix("\uFEFF").trim()
+-            require(body.startsWith("#EXTM3U", true) || body.contains("#EXTINF", true)) {
+-                "La dirección respondió, pero no entregó texto M3U. Un PHP debe devolver la lista en su respuesta."
++                val body = decode(bytes, connection.contentType).removePrefix("\uFEFF").trim()
++                require(body.startsWith("#EXTM3U", true) || body.contains("#EXTINF", true)) {
++                    "La dirección respondió, pero no entregó texto M3U."
++                }
++                val playlist = M3uParser.parsePlaylist(body)
++                require(playlist.channels.isNotEmpty()) { "Se recibió texto M3U, pero sin canales con enlaces válidos." }
++                return playlist
++            } finally {
++                connection.disconnect()
+             }
+-            val channels = M3uParser.parse(body)
+-            require(channels.isNotEmpty()) { "Se recibió texto M3U, pero no se encontraron canales con enlaces válidos." }
+-            return channels
+-        } finally {
+-            connection.disconnect()
+         }
+     }
+ 
+-    private const val MAX_BYTES = 5 * 1024 * 1024
++    private fun requireScheme(scheme: String) {
++        require(scheme.lowercase() in allowedSchemes) {
++            "Esquema no admitido: '${scheme.ifBlank { "(ninguno)" }}'. Usá http o https."
++        }
++    }
++
++    internal fun errorFor(code: Int): String = when (code) {
++        401, 403 -> "Credenciales rechazadas"
++        404 -> "Ruta incorrecta, revisá el formato get.php?username=...&type=m3u_plus"
++        in 500..599 -> "Error del servidor $code"
++        else -> "El servidor respondió HTTP $code"
++    }
++
++    private fun readLimited(input: InputStream): ByteArray {
++        val output = ByteArrayOutputStream()
++        val buffer = ByteArray(8192)
++        while (true) {
++            val count = input.read(buffer)
++            if (count < 0) break
++            require(output.size() + count <= MAX_BYTES) { "La respuesta supera el límite de 5 MB." }
++            output.write(buffer, 0, count)
++        }
++        return output.toByteArray()
++    }
++
++    /** Usa el charset declarado (UTF-8 por defecto); si UTF-8 no es válido, ISO-8859-1. */
++    internal fun decode(bytes: ByteArray, contentType: String? = null): String {
++        val declared = contentType?.substringAfter("charset=", "")?.substringBefore(';')?.trim()?.trim('"')
++        val charset = declared?.takeIf { it.isNotEmpty() }
++            ?.let { runCatching { Charset.forName(it) }.getOrNull() } ?: Charsets.UTF_8
++        if (charset != Charsets.UTF_8) return String(bytes, charset)
++        return try {
++            Charsets.UTF_8.newDecoder()
++                .onMalformedInput(CodingErrorAction.REPORT)
++                .onUnmappableCharacter(CodingErrorAction.REPORT)
++                .decode(ByteBuffer.wrap(bytes)).toString()
++        } catch (_: CharacterCodingException) {
++            String(bytes, Charsets.ISO_8859_1)
++        }
++    }
+ }
+diff --git a/app/src/main/java/com/xuper/inspector/MainActivity.kt b/app/src/main/java/com/xuper/inspector/MainActivity.kt
+index 2761292..ae1cca2 100644
+--- a/app/src/main/java/com/xuper/inspector/MainActivity.kt
++++ b/app/src/main/java/com/xuper/inspector/MainActivity.kt
+@@ -6,6 +6,12 @@ import android.net.VpnService
+ import android.net.Uri
+ import android.os.Build
+ import android.os.Bundle
++import android.provider.OpenableColumns
++import androidx.compose.foundation.clickable
++import androidx.compose.foundation.horizontalScroll
++import androidx.compose.foundation.rememberScrollState
++import androidx.compose.foundation.text.selection.SelectionContainer
++import androidx.compose.foundation.verticalScroll
+ import android.widget.Toast
+ import androidx.activity.ComponentActivity
+ import androidx.activity.compose.rememberLauncherForActivityResult
+@@ -35,22 +41,26 @@ import kotlinx.coroutines.withContext
+ import androidx.compose.ui.unit.dp
+ import androidx.compose.ui.unit.sp
+ 
+-data class Channel(val name: String, val url: String, val group: String = "", val logo: String = "", val favorite: Boolean = false, val tvgId: String = "", val attributes: Map<String, String> = emptyMap(), val options: List<String> = emptyList())
++data class Channel(val name: String, val url: String, val group: String = "", val logo: String = "", val favorite: Boolean = false, val tvgId: String = "", val attributes: Map<String, String> = emptyMap(), val options: List<String> = emptyList(), val extinf: String = "")
+ 
+ class MainActivity : ComponentActivity() {
+     override fun onCreate(savedInstanceState: Bundle?) {
+         super.onCreate(savedInstanceState)
+-        setContent { XuperInspectorApp() }
++        val saved = ChannelStore.load(this)
++        setContent { XuperInspectorApp(saved) }
+     }
+ }
+ 
+-@OptIn(ExperimentalMaterial3Api::class)
++@OptIn(ExperimentalMaterial3Api::class, kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+ @Composable
+-fun XuperInspectorApp() {
++fun XuperInspectorApp(saved: Pair<String, Playlist>? = null) {
+     val context = LocalContext.current
+     val scope = rememberCoroutineScope()
+-    var channels by remember { mutableStateOf(listOf<Channel>()) }
+-    var sourceName by remember { mutableStateOf("Ninguna lista cargada") }
++    var channels by remember { mutableStateOf(saved?.second?.channels ?: emptyList()) }
++    var listHeader by remember { mutableStateOf(saved?.second?.header ?: "#EXTM3U") }
++    var pastedText by remember { mutableStateOf("") }
++    var detail by remember { mutableStateOf<Channel?>(null) }
++    var sourceName by remember { mutableStateOf(saved?.first ?: "Ninguna lista cargada") }
+     var query by remember { mutableStateOf("") }
+     var playlistUrl by remember { mutableStateOf("") }
+     var jsonApiUrl by remember { mutableStateOf("") }
+@@ -70,6 +80,35 @@ fun XuperInspectorApp() {
+     var proxyActive by remember { mutableStateOf(ProxyCaptureStore.isActive(context)) }
+     var proxyLines by remember { mutableStateOf(ProxyCaptureStore.read(context).lines().filter { it.isNotBlank() }.takeLast(100)) }
+ 
++    val saveDispatcher = remember { Dispatchers.IO.limitedParallelism(1) }
++    LaunchedEffect(channels, sourceName, listHeader) {
++        if (saved == null && channels.isEmpty()) return@LaunchedEffect
++        try {
++            withContext(saveDispatcher) { ChannelStore.save(context, sourceName, Playlist(listHeader, channels)) }
++        } catch (e: java.io.IOException) { status = "No se pudo guardar la lista: ${e.message}" }
++    }
++
++    fun show(playlist: Playlist, name: String) {
++        channels = playlist.channels
++        listHeader = playlist.header
++        sourceName = name
++        status = "Lista cargada: ${playlist.channels.size} canales"
++    }
++
++    fun loadText(text: String, name: String) {
++        scope.launch {
++            val playlist = withContext(Dispatchers.Default) { M3uParser.parsePlaylist(text) }
++            if (playlist.channels.isEmpty()) status = "No se encontraron canales en el texto."
++            else show(playlist, name)
++        }
++    }
++
++    fun copy(url: String) {
++        val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
++        clipboard.setPrimaryClip(android.content.ClipData.newPlainText("URL", url))
++        Toast.makeText(context, "URL copiada", Toast.LENGTH_SHORT).show()
++    }
++
+     LaunchedEffect(Unit) {
+         while (true) {
+             delay(1000)
+@@ -110,10 +149,11 @@ fun XuperInspectorApp() {
+     val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+         if (uri != null) {
+             try {
+-                context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { reader ->
+-                    channels = parseM3u(reader.readText())
+-                    sourceName = uri.lastPathSegment ?: "Lista importada"
+-                    status = "Importación completada: ${channels.size} canales"
++                context.contentResolver.openInputStream(uri)?.use { input ->
++                    val playlist = M3uParser.parsePlaylist(M3uRemoteReader.decode(input.readBytes()), allowRelative = true)
++                    val name = context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
++                        ?.use { if (it.moveToFirst()) it.getString(0) else null }
++                    show(playlist, name ?: uri.lastPathSegment ?: "Lista importada")
+                 }
+             } catch (e: Exception) { status = "No se pudo leer el archivo: ${e.message}" }
+         }
+@@ -121,7 +161,7 @@ fun XuperInspectorApp() {
+     val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/x-mpegurl")) { uri ->
+         if (uri != null) {
+             try {
+-                context.contentResolver.openOutputStream(uri)?.bufferedWriter(Charsets.UTF_8)?.use { it.write(toM3u(channels)) }
++                context.contentResolver.openOutputStream(uri)?.bufferedWriter(Charsets.UTF_8)?.use { it.write(M3uParser.toM3u(channels, listHeader)) }
+                 status = "Lista exportada correctamente"
+             } catch (e: Exception) { status = "Error al exportar: ${e.message}" }
+         }
+@@ -143,6 +183,24 @@ fun XuperInspectorApp() {
+     )) {
+         val drawerState = rememberDrawerState(if (drawer) DrawerValue.Open else DrawerValue.Closed)
+         val scope = rememberCoroutineScope()
++        detail?.let { channel ->
++            val info = buildString {
++                appendLine("Nombre: ${channel.name}")
++                appendLine("URL: ${channel.url}")
++                if (channel.extinf.isNotEmpty()) appendLine("\n${channel.extinf}")
++                if (channel.attributes.isNotEmpty()) appendLine("\nAtributos:")
++                channel.attributes.forEach { (key, value) -> appendLine("$key=$value") }
++                if (channel.options.isNotEmpty()) appendLine("\nOpciones:")
++                channel.options.forEach(::appendLine)
++            }
++            AlertDialog(
++                onDismissRequest = { detail = null },
++                title = { Text("Ficha del canal") },
++                text = { SelectionContainer { Text(info, Modifier.verticalScroll(rememberScrollState()), fontSize = 12.sp) } },
++                confirmButton = { TextButton(onClick = { copy(channel.url) }) { Text("Copiar URL completa") } },
++                dismissButton = { TextButton(onClick = { detail = null }) { Text("Cerrar") } }
++            )
++        }
+         ModalNavigationDrawer(drawerState = drawerState, drawerContent = {
+             ModalDrawerSheet {
+                 Text("XUPER INSPECTOR", modifier = Modifier.padding(20.dp), fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+@@ -211,13 +269,13 @@ fun XuperInspectorApp() {
+                             shape = RoundedCornerShape(18.dp)) {
+                             Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                 Text("LEER LISTA DESDE INTERNET", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
+-                                Text("Admite enlaces HTTPS que devuelvan M3U directamente, incluidos endpoints .php cuando su respuesta sea una lista.", fontSize = 12.sp, color = Color.LightGray)
++                                Text("Admite enlaces HTTP y HTTPS que devuelvan M3U directamente, incluidos endpoints .php cuando su respuesta sea una lista.", fontSize = 12.sp, color = Color.LightGray)
+                                 OutlinedTextField(
+                                     value = playlistUrl,
+                                     onValueChange = { playlistUrl = it },
+                                     modifier = Modifier.fillMaxWidth(),
+                                     label = { Text("URL de lista M3U / PHP") },
+-                                    placeholder = { Text("https://servidor.example/lista.php") },
++                                    placeholder = { Text("http://servidor:8080/get.php?username=...&password=...&type=m3u_plus") },
+                                     singleLine = true
+                                 )
+                                 Button(
+@@ -227,9 +285,7 @@ fun XuperInspectorApp() {
+                                             status = "Consultando la dirección y comprobando si devuelve M3U…"
+                                             try {
+                                                 val loaded = withContext(Dispatchers.IO) { M3uRemoteReader.read(playlistUrl) }
+-                                                channels = loaded
+-                                                sourceName = playlistUrl.substringBefore('?').substringAfterLast('/').ifBlank { "Lista remota" }
+-                                                status = "Lista remota cargada correctamente: ${loaded.size} canales"
++                                                show(loaded, playlistUrl.substringBefore('?').substringAfterLast('/').ifBlank { "Lista remota" })
+                                             } catch (error: Exception) {
+                                                 status = "No se pudo leer la lista: ${error.message ?: "respuesta no válida"}"
+                                             } finally {
+@@ -242,6 +298,17 @@ fun XuperInspectorApp() {
+                                 ) {
+                                     Text(if (remoteLoading) "LEYENDO…" else "LEER LISTA")
+                                 }
++                                OutlinedTextField(value = pastedText, onValueChange = { pastedText = it },
++                                    modifier = Modifier.fillMaxWidth(), label = { Text("Pegar lista M3U") },
++                                    minLines = 3, maxLines = 8)
++                                OutlinedButton(onClick = { loadText(pastedText, "Texto pegado") },
++                                    enabled = pastedText.isNotBlank(), modifier = Modifier.fillMaxWidth()) { Text("LEER TEXTO") }
++                                OutlinedButton(onClick = {
++                                    val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
++                                    val text = clipboard.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString()
++                                    if (text.isNullOrBlank()) status = "El portapapeles está vacío."
++                                    else loadText(text, "Portapapeles")
++                                }, modifier = Modifier.fillMaxWidth()) { Text("Pegar del portapapeles") }
+                             }
+                         }
+                     }
+@@ -261,6 +328,7 @@ fun XuperInspectorApp() {
+                                         try {
+                                             val loaded = withContext(Dispatchers.IO) { JsonApiReader.read(jsonApiUrl) }
+                                             channels = loaded
++                                            listHeader = "#EXTM3U"
+                                             sourceName = jsonApiUrl.substringBefore('?').substringAfterLast('/').ifBlank { "API JSON" }
+                                             status = "Respuesta JSON analizada: ${loaded.size} canales reconocidos."
+                                         } catch (error: Exception) {
+@@ -306,6 +374,7 @@ fun XuperInspectorApp() {
+                                                 XtreamApiReader.read(xtreamServer, xtreamUsername, xtreamPassword, allowInsecureXtream)
+                                             }
+                                             channels = loaded
++                                            listHeader = "#EXTM3U"
+                                             sourceName = "API IPTV · ${loaded.size} canales"
+                                             status = "API leída correctamente: ${loaded.size} canales. Ya puedes exportar la lista M3U."
+                                         } catch (error: Exception) {
+@@ -335,18 +404,24 @@ fun XuperInspectorApp() {
+                         OutlinedTextField(value = query, onValueChange = { query = it }, modifier = Modifier.fillMaxWidth(), placeholder = { Text("Buscar canal o grupo") }, leadingIcon = { Icon(Icons.Default.Search, null) }, singleLine = true)
+                     }
+                     items(channels.filter { it.name.contains(query, true) || it.group.contains(query, true) }) { channel ->
++                        var expanded by remember(channel.url, channel.name) { mutableStateOf(false) }
+                         Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+-                            Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+-                                Column(Modifier.weight(1f)) {
+-                                    Text(channel.name, fontWeight = FontWeight.SemiBold)
+-                                    if (channel.group.isNotBlank()) Text(channel.group, color = MaterialTheme.colorScheme.primary, fontSize = 11.sp)
+-                                    Text(channel.url, color = Color.LightGray, fontSize = 10.sp, maxLines = 2)
++                            Column(Modifier.fillMaxWidth().clickable { expanded = !expanded }.padding(12.dp)) {
++                                Text(channel.name, fontWeight = FontWeight.SemiBold)
++                                if (channel.group.isNotBlank()) Text(channel.group, color = MaterialTheme.colorScheme.primary, fontSize = 11.sp)
++                                SelectionContainer {
++                                    Text(channel.url, color = Color.LightGray, fontSize = 12.sp, fontFamily = FontFamily.Monospace,
++                                        softWrap = expanded,
++                                        modifier = if (expanded) Modifier.fillMaxWidth() else Modifier.horizontalScroll(rememberScrollState()))
+                                 }
+-                                IconButton(onClick = { channels = channels.map { if (it == channel) it.copy(favorite = !it.favorite) else it } }) {
+-                                    Icon(if (channel.favorite) Icons.Default.Star else Icons.Default.StarBorder, "Favorito", tint = MaterialTheme.colorScheme.primary)
+-                                }
+-                                IconButton(onClick = { android.content.ClipData.newPlainText("URL", channel.url).also { clip -> (context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager).setPrimaryClip(clip) }; Toast.makeText(context, "URL copiada", Toast.LENGTH_SHORT).show() }) {
+-                                    Icon(Icons.Default.ContentCopy, "Copiar URL")
++                                Row(verticalAlignment = Alignment.CenterVertically) {
++                                    TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "Contraer" else "Expandir") }
++                                    TextButton(onClick = { detail = channel }) { Text("Ficha del canal") }
++                                    Spacer(Modifier.weight(1f))
++                                    IconButton(onClick = { channels = channels.map { if (it == channel) it.copy(favorite = !it.favorite) else it } }) {
++                                        Icon(if (channel.favorite) Icons.Default.Star else Icons.Default.StarBorder, "Favorito", tint = MaterialTheme.colorScheme.primary)
++                                    }
++                                    IconButton(onClick = { copy(channel.url) }) { Icon(Icons.Default.ContentCopy, "Copiar URL") }
+                                 }
+                             }
+                         }
+diff --git a/app/src/test/java/com/xuper/inspector/M3uImportTest.kt b/app/src/test/java/com/xuper/inspector/M3uImportTest.kt
+new file mode 100644
+index 0000000..1439e5b
+--- /dev/null
++++ b/app/src/test/java/com/xuper/inspector/M3uImportTest.kt
+@@ -0,0 +1,51 @@
++package com.xuper.inspector
++
++import org.junit.Assert.assertEquals
++import org.junit.Test
++
++class M3uImportTest {
++    @Test
++    fun parsesHttpPortAndQueryCredentials() {
++        val url = "http://host.test:8080/get.php?username=u&password=p&type=m3u_plus"
++        assertEquals(url, M3uParser.parse("#EXTINF:-1,Uno\n$url").single().url)
++    }
++
++    @Test
++    fun decodesLatin1() {
++        val bytes = "#EXTINF:-1,Canción Ñandú\nhttp://h/1".toByteArray(Charsets.ISO_8859_1)
++        assertEquals("Canción Ñandú", M3uParser.parse(M3uRemoteReader.decode(bytes)).single().name)
++    }
++
++    @Test
++    fun roundtripKeepsHeaderExtinfAndOptions() {
++        val source = listOf(
++            "#EXTM3U url-tvg=\"http://h/epg.xml\"",
++            "#EXTINF:0 tvg-id=\"a\" catchup=\"default\",A &amp; B",
++            "#EXTVLCOPT:http-user-agent=Test",
++            "#KODIPROP:inputstream=adaptive",
++            "http://h/1"
++        ).joinToString("\n", postfix = "\n")
++        val list = M3uParser.parsePlaylist(source)
++        assertEquals("A & B", list.channels.single().name)
++        assertEquals(source, M3uParser.toM3u(list.channels, list.header).replace("\r\n", "\n"))
++    }
++
++    @Test
++    fun keepsMmsAndProtocolRelative() {
++        val urls = listOf("mms://h/a", "//h/ruta")
++        assertEquals(urls, M3uParser.parse(urls.joinToString("\n")).map { it.url })
++    }
++
++    @Test
++    fun relativeOnlyForLocalFiles() {
++        assertEquals(0, M3uParser.parse("videos/a.ts").size)
++        assertEquals("videos/a.ts", M3uParser.parse("videos/a.ts", allowRelative = true).single().url)
++    }
++
++    @Test
++    fun handlesBom() {
++        val list = M3uParser.parsePlaylist("\uFEFF#EXTM3U x=\"1\"\n#EXTINF:-1,A\nhttp://h/1")
++        assertEquals("#EXTM3U x=\"1\"", list.header)
++        assertEquals(1, list.channels.size)
++    }
++}
