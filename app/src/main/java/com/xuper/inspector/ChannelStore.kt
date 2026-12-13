@@ -34,7 +34,9 @@ object ChannelStore {
     }
 
     fun load(context: Context): Pair<String, Playlist>? = runCatching {
-        val root = JSONObject(String(file(context).readFully(), Charsets.UTF_8))
+        val target = file(context)
+        val bytes = if (android.os.Build.VERSION.SDK_INT >= 33) target.readFully() else target.openRead().use { it.readBytes() }
+        val root = JSONObject(String(bytes, Charsets.UTF_8))
         val rows = root.getJSONArray("channels")
         val channels = List(rows.length()) { i ->
             val o = rows.getJSONObject(i)
