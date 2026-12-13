@@ -1,6 +1,10 @@
 package com.xuper.inspector
 
 import android.content.Context
+import android.content.ContentValues
+import android.os.Environment
+import android.provider.MediaStore
+import android.net.Uri
 import android.content.Intent
 import android.security.KeyChain
 import android.util.Base64
@@ -67,6 +71,33 @@ object CaStore {
             putExtra(KeyChain.EXTRA_CERTIFICATE, requireCa(context).encoded)
             putExtra(KeyChain.EXTRA_NAME, CN)
         }
+
+    /**
+     * Android 11+ no permite entregar la CA directamente al instalador mediante
+     * KeyChain.createInstallIntent(). Guarda el DER en Descargas para que el usuario
+     * lo seleccione desde Ajustes > Seguridad > Instalar un certificado.
+     */
+    fun exportCaToDownloads(context: Context): Uri {
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, "Xuper Inspector CA.crt")
+            put(MediaStore.MediaColumns.MIME_TYPE, "application/x-x509-ca-cert")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val resolver = context.contentResolver
+        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            ?: error("Android no permitió crear el archivo del certificado en Descargas.")
+        try {
+            resolver.openOutputStream(uri, "w")?.use { it.write(requireCa(context).encoded) }
+                ?: error("No se pudo escribir el certificado.")
+            val ready = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+            resolver.update(uri, ready, null, null)
+            return uri
+        } catch (error: Exception) {
+            resolver.delete(uri, null, null)
+            throw error
+        }
+    }
 
     /** Instala en el almacén de sistema usando root. Bloqueante: llamar desde IO. */
     fun installToSystem(context: Context): Boolean = try {
