@@ -87,6 +87,7 @@ class LocalHttpProxyService : Service() {
                     (uri.rawQuery?.let { "?$it" } ?: "")
                 val fullUrl = if (uri.scheme != null) uri.toASCIIString() else "http://$host$path"
                 ProxyCaptureStore.add(this, "HTTP", "$method $fullUrl")
+                getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification())
                 Socket().use { upstream ->
                     upstream.connect(InetSocketAddress(host, port), 10000)
                     upstream.soTimeout = 20000
