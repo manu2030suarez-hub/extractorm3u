@@ -6,6 +6,12 @@ import android.net.VpnService
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -35,22 +41,26 @@ import kotlinx.coroutines.withContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-data class Channel(val name: String, val url: String, val group: String = "", val logo: String = "", val favorite: Boolean = false, val tvgId: String = "", val attributes: Map<String, String> = emptyMap(), val options: List<String> = emptyList())
+data class Channel(val name: String, val url: String, val group: String = "", val logo: String = "", val favorite: Boolean = false, val tvgId: String = "", val attributes: Map<String, String> = emptyMap(), val options: List<String> = emptyList(), val extinf: String = "")
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { XuperInspectorApp() }
+        val saved = ChannelStore.load(this)
+        setContent { XuperInspectorApp(saved) }
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 @Composable
-fun XuperInspectorApp() {
+fun XuperInspectorApp(saved: Pair<String, Playlist>? = null) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var channels by remember { mutableStateOf(listOf<Channel>()) }
-    var sourceName by remember { mutableStateOf("Ninguna lista cargada") }
+    var channels by remember { mutableStateOf(saved?.second?.channels ?: emptyList()) }
+    var listHeader by remember { mutableStateOf(saved?.second?.header ?: "#EXTM3U") }
+    var pastedText by remember { mutableStateOf("") }
+    var detail by remember { mutableStateOf<Channel?>(null) }
+    var sourceName by remember { mutableStateOf(saved?.first ?: "Ninguna lista cargada") }
     var query by remember { mutableStateOf("") }
     var playlistUrl by remember { mutableStateOf("") }
     var jsonApiUrl by remember { mutableStateOf("") }
@@ -69,6 +79,35 @@ fun XuperInspectorApp() {
     var captureActive by remember { mutableStateOf(CaptureStore.isActive(context)) }
     var proxyActive by remember { mutableStateOf(ProxyCaptureStore.isActive(context)) }
     var proxyLines by remember { mutableStateOf(ProxyCaptureStore.read(context).lines().filter { it.isNotBlank() }.takeLast(100)) }
+
+    val saveDispatcher = remember { Dispatchers.IO.limitedParallelism(1) }
+    LaunchedEffect(channels, sourceName, listHeader) {
+        if (saved == null && channels.isEmpty()) return@LaunchedEffect
+        try {
+            withContext(saveDispatcher) { ChannelStore.save(context, sourceName, Playlist(listHeader, channels)) }
+        } catch (e: java.io.IOException) { status = "No se pudo guardar la lista: ${e.message}" }
+    }
+
+    fun show(playlist: Playlist, name: String) {
+        channels = playlist.channels
+        listHeader = playlist.header
+        sourceName = name
+        status = "Lista cargada: ${playlist.channels.size} canales"
+    }
+
+    fun loadText(text: String, name: String) {
+        scope.launch {
+            val playlist = withContext(Dispatchers.Default) { M3uParser.parsePlaylist(text) }
+            if (playlist.channels.isEmpty()) status = "No se encontraron canales en el texto."
+            else show(playlist, name)
+        }
+    }
+
+    fun copy(url: String) {
+        val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+        clipboard.setPrimaryClip(android.content.ClipData.newPlainText("URL", url))
+        Toast.makeText(context, "URL copiada", Toast.LENGTH_SHORT).show()
+    }
 
     LaunchedEffect(Unit) {
         while (true) {
@@ -110,10 +149,11 @@ fun XuperInspectorApp() {
     val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri != null) {
             try {
-                context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { reader ->
-                    channels = parseM3u(reader.readText())
-                    sourceName = uri.lastPathSegment ?: "Lista importada"
-                    status = "Importación completada: ${channels.size} canales"
+                context.contentResolver.openInputStream(uri)?.use { input ->
+                    val playlist = M3uParser.parsePlaylist(M3uRemoteReader.decode(input.readBytes()), allowRelative = true)
+                    val name = context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                        ?.use { if (it.moveToFirst()) it.getString(0) else null }
+                    show(playlist, name ?: uri.lastPathSegment ?: "Lista importada")
                 }
             } catch (e: Exception) { status = "No se pudo leer el archivo: ${e.message}" }
         }
@@ -121,7 +161,7 @@ fun XuperInspectorApp() {
     val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/x-mpegurl")) { uri ->
         if (uri != null) {
             try {
-                context.contentResolver.openOutputStream(uri)?.bufferedWriter(Charsets.UTF_8)?.use { it.write(toM3u(channels)) }
+                context.contentResolver.openOutputStream(uri)?.bufferedWriter(Charsets.UTF_8)?.use { it.write(M3uParser.toM3u(channels, listHeader)) }
                 status = "Lista exportada correctamente"
             } catch (e: Exception) { status = "Error al exportar: ${e.message}" }
         }
@@ -143,6 +183,24 @@ fun XuperInspectorApp() {
     )) {
         val drawerState = rememberDrawerState(if (drawer) DrawerValue.Open else DrawerValue.Closed)
         val scope = rememberCoroutineScope()
+        detail?.let { channel ->
+            val info = buildString {
+                appendLine("Nombre: ${channel.name}")
+                appendLine("URL: ${channel.url}")
+                if (channel.extinf.isNotEmpty()) appendLine("\n${channel.extinf}")
+                if (channel.attributes.isNotEmpty()) appendLine("\nAtributos:")
+                channel.attributes.forEach { (key, value) -> appendLine("$key=$value") }
+                if (channel.options.isNotEmpty()) appendLine("\nOpciones:")
+                channel.options.forEach(::appendLine)
+            }
+            AlertDialog(
+                onDismissRequest = { detail = null },
+                title = { Text("Ficha del canal") },
+                text = { SelectionContainer { Text(info, Modifier.verticalScroll(rememberScrollState()), fontSize = 12.sp) } },
+                confirmButton = { TextButton(onClick = { copy(channel.url) }) { Text("Copiar URL completa") } },
+                dismissButton = { TextButton(onClick = { detail = null }) { Text("Cerrar") } }
+            )
+        }
         ModalNavigationDrawer(drawerState = drawerState, drawerContent = {
             ModalDrawerSheet {
                 Text("XUPER INSPECTOR", modifier = Modifier.padding(20.dp), fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
@@ -211,13 +269,13 @@ fun XuperInspectorApp() {
                             shape = RoundedCornerShape(18.dp)) {
                             Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Text("LEER LISTA DESDE INTERNET", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
-                                Text("Admite enlaces HTTPS que devuelvan M3U directamente, incluidos endpoints .php cuando su respuesta sea una lista.", fontSize = 12.sp, color = Color.LightGray)
+                                Text("Admite enlaces HTTP y HTTPS que devuelvan M3U directamente, incluidos endpoints .php cuando su respuesta sea una lista.", fontSize = 12.sp, color = Color.LightGray)
                                 OutlinedTextField(
                                     value = playlistUrl,
                                     onValueChange = { playlistUrl = it },
                                     modifier = Modifier.fillMaxWidth(),
                                     label = { Text("URL de lista M3U / PHP") },
-                                    placeholder = { Text("https://servidor.example/lista.php") },
+                                    placeholder = { Text("http://servidor:8080/get.php?username=...&password=...&type=m3u_plus") },
                                     singleLine = true
                                 )
                                 Button(
@@ -227,9 +285,7 @@ fun XuperInspectorApp() {
                                             status = "Consultando la dirección y comprobando si devuelve M3U…"
                                             try {
                                                 val loaded = withContext(Dispatchers.IO) { M3uRemoteReader.read(playlistUrl) }
-                                                channels = loaded
-                                                sourceName = playlistUrl.substringBefore('?').substringAfterLast('/').ifBlank { "Lista remota" }
-                                                status = "Lista remota cargada correctamente: ${loaded.size} canales"
+                                                show(loaded, playlistUrl.substringBefore('?').substringAfterLast('/').ifBlank { "Lista remota" })
                                             } catch (error: Exception) {
                                                 status = "No se pudo leer la lista: ${error.message ?: "respuesta no válida"}"
                                             } finally {
@@ -242,6 +298,17 @@ fun XuperInspectorApp() {
                                 ) {
                                     Text(if (remoteLoading) "LEYENDO…" else "LEER LISTA")
                                 }
+                                OutlinedTextField(value = pastedText, onValueChange = { pastedText = it },
+                                    modifier = Modifier.fillMaxWidth(), label = { Text("Pegar lista M3U") },
+                                    minLines = 3, maxLines = 8)
+                                OutlinedButton(onClick = { loadText(pastedText, "Texto pegado") },
+                                    enabled = pastedText.isNotBlank(), modifier = Modifier.fillMaxWidth()) { Text("LEER TEXTO") }
+                                OutlinedButton(onClick = {
+                                    val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                                    val text = clipboard.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString()
+                                    if (text.isNullOrBlank()) status = "El portapapeles está vacío."
+                                    else loadText(text, "Portapapeles")
+                                }, modifier = Modifier.fillMaxWidth()) { Text("Pegar del portapapeles") }
                             }
                         }
                     }
@@ -261,6 +328,7 @@ fun XuperInspectorApp() {
                                         try {
                                             val loaded = withContext(Dispatchers.IO) { JsonApiReader.read(jsonApiUrl) }
                                             channels = loaded
+                                            listHeader = "#EXTM3U"
                                             sourceName = jsonApiUrl.substringBefore('?').substringAfterLast('/').ifBlank { "API JSON" }
                                             status = "Respuesta JSON analizada: ${loaded.size} canales reconocidos."
                                         } catch (error: Exception) {
@@ -306,6 +374,7 @@ fun XuperInspectorApp() {
                                                 XtreamApiReader.read(xtreamServer, xtreamUsername, xtreamPassword, allowInsecureXtream)
                                             }
                                             channels = loaded
+                                            listHeader = "#EXTM3U"
                                             sourceName = "API IPTV · ${loaded.size} canales"
                                             status = "API leída correctamente: ${loaded.size} canales. Ya puedes exportar la lista M3U."
                                         } catch (error: Exception) {
@@ -335,18 +404,24 @@ fun XuperInspectorApp() {
                         OutlinedTextField(value = query, onValueChange = { query = it }, modifier = Modifier.fillMaxWidth(), placeholder = { Text("Buscar canal o grupo") }, leadingIcon = { Icon(Icons.Default.Search, null) }, singleLine = true)
                     }
                     items(channels.filter { it.name.contains(query, true) || it.group.contains(query, true) }) { channel ->
+                        var expanded by remember(channel.url, channel.name) { mutableStateOf(false) }
                         Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-                            Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Column(Modifier.weight(1f)) {
-                                    Text(channel.name, fontWeight = FontWeight.SemiBold)
-                                    if (channel.group.isNotBlank()) Text(channel.group, color = MaterialTheme.colorScheme.primary, fontSize = 11.sp)
-                                    Text(channel.url, color = Color.LightGray, fontSize = 10.sp, maxLines = 2)
+                            Column(Modifier.fillMaxWidth().clickable { expanded = !expanded }.padding(12.dp)) {
+                                Text(channel.name, fontWeight = FontWeight.SemiBold)
+                                if (channel.group.isNotBlank()) Text(channel.group, color = MaterialTheme.colorScheme.primary, fontSize = 11.sp)
+                                SelectionContainer {
+                                    Text(channel.url, color = Color.LightGray, fontSize = 12.sp, fontFamily = FontFamily.Monospace,
+                                        softWrap = expanded,
+                                        modifier = if (expanded) Modifier.fillMaxWidth() else Modifier.horizontalScroll(rememberScrollState()))
                                 }
-                                IconButton(onClick = { channels = channels.map { if (it == channel) it.copy(favorite = !it.favorite) else it } }) {
-                                    Icon(if (channel.favorite) Icons.Default.Star else Icons.Default.StarBorder, "Favorito", tint = MaterialTheme.colorScheme.primary)
-                                }
-                                IconButton(onClick = { android.content.ClipData.newPlainText("URL", channel.url).also { clip -> (context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager).setPrimaryClip(clip) }; Toast.makeText(context, "URL copiada", Toast.LENGTH_SHORT).show() }) {
-                                    Icon(Icons.Default.ContentCopy, "Copiar URL")
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "Contraer" else "Expandir") }
+                                    TextButton(onClick = { detail = channel }) { Text("Ficha del canal") }
+                                    Spacer(Modifier.weight(1f))
+                                    IconButton(onClick = { channels = channels.map { if (it == channel) it.copy(favorite = !it.favorite) else it } }) {
+                                        Icon(if (channel.favorite) Icons.Default.Star else Icons.Default.StarBorder, "Favorito", tint = MaterialTheme.colorScheme.primary)
+                                    }
+                                    IconButton(onClick = { copy(channel.url) }) { Icon(Icons.Default.ContentCopy, "Copiar URL") }
                                 }
                             }
                         }

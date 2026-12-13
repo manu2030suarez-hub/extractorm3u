@@ -1,13 +1,17 @@
 package com.xuper.inspector
 
-import org.json.JSONArray
-import org.json.JSONObject
+data class Playlist(val header: String = "#EXTM3U", val channels: List<Channel> = emptyList())
 
 /** Parses user-supplied or otherwise authorized Extended M3U text. */
 object M3uParser {
     private val attributeRegex = Regex("""([A-Za-z0-9_-]+)\s*=\s*("(?:[^"]*)"|'(?:[^']*)'|[^\s,]+)""")
 
-    fun parse(input: String): List<Channel> {
+    fun parse(input: String, allowRelative: Boolean = false): List<Channel> =
+        parsePlaylist(input, allowRelative).channels
+
+    fun parsePlaylist(input: String, allowRelative: Boolean = false): Playlist {
+        var listHeader = "#EXTM3U"
+        var pendingExtinf = ""
         val result = mutableListOf<Channel>()
         var pendingName = ""
         var pendingGroup = ""
@@ -20,21 +24,26 @@ object M3uParser {
             val line = raw.trim()
             when {
                 line.isEmpty() -> Unit
+                line.startsWith("#EXTM3U", ignoreCase = true) -> listHeader = line
                 line.startsWith("#EXTINF", ignoreCase = true) -> {
+                    pendingExtinf = line
                     val comma = findDisplayNameSeparator(line)
                     val header = if (comma >= 0) line.substring(0, comma) else line
-                    pendingName = if (comma >= 0) line.substring(comma + 1).trim() else ""
+                    pendingName = if (comma >= 0) decodeEntities(line.substring(comma + 1).trim()) else ""
                     pendingAttributes = parseAttributes(header)
                     pendingGroup = pendingAttributes["group-title"].orEmpty()
                     pendingLogo = pendingAttributes["tvg-logo"].orEmpty()
                     pendingTvgId = pendingAttributes["tvg-id"].orEmpty()
                 }
-                line.startsWith("#EXTGRP:", ignoreCase = true) -> pendingGroup = line.substringAfter(':').trim()
+                line.startsWith("#EXTGRP:", ignoreCase = true) -> {
+                    pendingGroup = line.substringAfter(':').trim()
+                    pendingOptions.add(line)
+                }
                 line.startsWith("#EXTVLCOPT:", ignoreCase = true) ||
                     line.startsWith("#KODIPROP:", ignoreCase = true) ||
                     line.startsWith("#EXTHTTP:", ignoreCase = true) -> pendingOptions.add(line)
-                line.startsWith("#") -> Unit
-                isStreamUrl(line) -> {
+                line.startsWith("#") -> if (pendingExtinf.isNotEmpty()) pendingOptions.add(line)
+                isStreamUrl(line, allowRelative) -> {
                     val fallbackName = line.substringAfterLast('/').substringBefore('?').ifBlank { "Canal sin nombre" }
                     result += Channel(
                         name = pendingName.ifBlank { fallbackName },
@@ -43,9 +52,11 @@ object M3uParser {
                         logo = pendingLogo,
                         tvgId = pendingTvgId,
                         attributes = pendingAttributes.toMap(),
-                        options = pendingOptions.toList()
+                        options = pendingOptions.toList(),
+                        extinf = pendingExtinf
                     )
                     pendingName = ""
+                    pendingExtinf = ""
                     pendingGroup = ""
                     pendingLogo = ""
                     pendingTvgId = ""
@@ -54,20 +65,25 @@ object M3uParser {
                 }
             }
         }
-        return result
+        return Playlist(listHeader, result)
     }
 
-    fun toM3u(channels: List<Channel>): String = buildString {
-        appendLine("#EXTM3U")
+    fun toM3u(channels: List<Channel>, header: String = "#EXTM3U"): String = buildString {
+        appendLine(header)
         channels.forEach { channel ->
-            val attrs = linkedMapOf<String, String>()
-            attrs.putAll(channel.attributes)
-            if (channel.tvgId.isNotBlank()) attrs["tvg-id"] = channel.tvgId
-            if (channel.logo.isNotBlank()) attrs["tvg-logo"] = channel.logo
-            if (channel.group.isNotBlank()) attrs["group-title"] = channel.group
-            append("#EXTINF:-1")
-            attrs.forEach { (key, value) -> append(" $key=\"\${escapeAttribute(value)}\"") }
-            appendLine(",\${channel.name}")
+            if (channel.extinf.isNotEmpty()) {
+                // Línea original: conserva duración, orden y comillas de los atributos.
+                appendLine(channel.extinf)
+            } else {
+                val attrs = linkedMapOf<String, String>()
+                attrs.putAll(channel.attributes)
+                if (channel.tvgId.isNotBlank()) attrs["tvg-id"] = channel.tvgId
+                if (channel.logo.isNotBlank()) attrs["tvg-logo"] = channel.logo
+                if (channel.group.isNotBlank()) attrs["group-title"] = channel.group
+                append("#EXTINF:-1")
+                attrs.forEach { (key, value) -> append(" $key=\"${escapeAttribute(value)}\"") }
+                appendLine(",${channel.name}")
+            }
             channel.options.forEach(::appendLine)
             appendLine(channel.url)
         }
@@ -137,10 +153,19 @@ object M3uParser {
         return -1
     }
 
-    private fun isStreamUrl(line: String): Boolean =
-        line.startsWith("http://", true) || line.startsWith("https://", true) ||
-            line.startsWith("rtmp://", true) || line.startsWith("rtsp://", true) ||
-            line.startsWith("udp://", true)
+    private val schemes = listOf("http://", "https://", "rtmp://", "rtsp://", "udp://",
+        "mms://", "rtp://", "ftp://", "file://", "//")
+
+    private fun isStreamUrl(line: String, allowRelative: Boolean): Boolean =
+        schemes.any { line.startsWith(it, ignoreCase = true) } ||
+            (allowRelative && !line.contains("://") && !line.startsWith("<"))
+
+    // Una sola pasada: "&amp;quot;" queda como "&quot;".
+    private val entityRegex = Regex("&(amp|quot|#39);")
+
+    private fun decodeEntities(value: String): String = entityRegex.replace(value) {
+        when (it.groupValues[1]) { "amp" -> "&"; "quot" -> "\""; else -> "'" }
+    }
 
     private fun escapeAttribute(value: String): String = value.replace("\"", "'")
 }

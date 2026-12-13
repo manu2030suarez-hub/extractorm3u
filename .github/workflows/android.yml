@@ -32,8 +32,10 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
+      - name: Tests unitarios
+        run: gradle --no-daemon test
       - name: Compilar APK
-        run: gradle --no-daemon testDebugUnitTest assembleDebug
+        run: gradle --no-daemon assembleDebug
       - name: Publicar APK
         uses: actions/upload-artifact@v4
         with:
